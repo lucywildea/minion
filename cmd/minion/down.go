@@ -99,6 +99,10 @@ func killDaemon() {
 	}
 
 	pidStr := strings.TrimSpace(string(pidBytes))
+	// PID files may carry "pid" or "pid bootTime"; strip any extra fields.
+	if sp := strings.Fields(pidStr); len(sp) > 0 {
+		pidStr = sp[0]
+	}
 	pid, err := strconv.Atoi(pidStr)
 	if err != nil {
 		_ = os.Remove(config.PIDPath)

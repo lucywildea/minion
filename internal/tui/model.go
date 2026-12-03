@@ -180,11 +180,7 @@ func (m *model) loadState() {
 		return !iDisabled && jDisabled
 	})
 
-	if _, err := os.Stat(config.PIDPath); err == nil {
-		m.daemonRunning = true
-	} else {
-		m.daemonRunning = false
-	}
+	m.daemonRunning = config.DaemonRunning()
 
 	if m.db != nil {
 		m.activeJobs, _ = m.db.GetActiveJobs()

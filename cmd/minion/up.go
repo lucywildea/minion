@@ -51,6 +51,11 @@ Usage:
 			defer unlock()
 		}
 
+		var touched []struct {
+			name    string
+			prior   bool
+			display string
+		}
 		startedCount := 0
 		for _, m := range minions {
 			if target == "all" || m.Filename == target || m.Name == target {
@@ -62,6 +67,7 @@ Usage:
 					continue
 				}
 
+				prior := dbStore.GetMinionStatus(m.Filename)
 				if err := dbStore.SetMinionStatus(m.Filename, true); err != nil {
 					fmt.Printf("Error starting %s: %v\n", m.Name, err)
 					continue
@@ -70,7 +76,11 @@ Usage:
 
 				displayName := strings.TrimSuffix(m.Filename, ".yaml")
 				displayName = strings.TrimSuffix(displayName, ".yml")
-				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render(fmt.Sprintf("%s is Up", displayName)))
+				touched = append(touched, struct {
+					name    string
+					prior   bool
+					display string
+				}{m.Filename, prior, displayName})
 			}
 		}
 
@@ -85,9 +95,21 @@ Usage:
 		}
 
 		if !isDaemonRunning() {
-			runDetached()
+			if !runDetached() {
+				// The daemon never confirmed readiness: do not report a
+				// successful activation, and restore the pre-up flag state.
+				for _, t := range touched {
+					_ = dbStore.SetMinionStatus(t.name, t.prior)
+					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup; %s was not scheduled (restored to its previous state).", t.display)))
+				}
+				os.Exit(1)
+			}
 		}
-	},
+
+		for _, t := range touched {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render(fmt.Sprintf("%s is Up", t.display)))
+		}
+		},
 }
 
 func init() {

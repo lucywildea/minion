@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 func setTestPIDPath(t *testing.T, path string) {
@@ -14,6 +16,35 @@ func setTestPIDPath(t *testing.T, path string) {
 	old := PIDPath
 	PIDPath = path
 	t.Cleanup(func() { PIDPath = old })
+}
+
+func writePIDFile(t *testing.T, content string) {
+	t.Helper()
+	if err := os.WriteFile(PIDPath, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// bootTimeOf returns the /proc start time of a live process.
+func bootTimeOf(t *testing.T, pid int) string {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("boot-time ownership is linux-only")
+	}
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		t.Fatalf("cannot read /proc stat for pid %d: %v", pid, err)
+	}
+	s := string(raw)
+	close := strings.LastIndex(s, ")")
+	if close < 0 || close+2 >= len(s) {
+		t.Fatalf("unexpected /proc stat layout for pid %d", pid)
+	}
+	fields := strings.Fields(s[close+2:])
+	if len(fields) < 20 {
+		t.Fatalf("unexpected /proc stat fields for pid %d", pid)
+	}
+	return fields[19]
 }
 
 func TestProbeDaemonStateClassifiesFromPIDFile(t *testing.T) {
@@ -30,29 +61,37 @@ func TestProbeDaemonStateClassifiesFromPIDFile(t *testing.T) {
 	}
 
 	// Garbage content: uncertain.
-	if err := os.WriteFile(PIDPath, []byte("not-a-pid"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writePIDFile(t, "not-a-pid")
 	if got := ProbeDaemonState(); got != DaemonProbeUncertain {
 		t.Fatalf("garbage pid file: want uncertain, got %d", got)
 	}
 
-	// Provable corpse: far-out pid that maps to nothing.
-	if err := os.WriteFile(PIDPath, []byte("99999999"), 0600); err != nil {
-		t.Fatal(err)
+	// Too many fields: uncertain.
+	writePIDFile(t, "123 456 789")
+	if got := ProbeDaemonState(); got != DaemonProbeUncertain {
+		t.Fatalf("overlong pid record: want uncertain, got %d", got)
 	}
+
+	// Provable corpse: far-out pid that maps to nothing.
+	writePIDFile(t, "99999999")
 	if got := ProbeDaemonState(); got != DaemonProbeConfirmedDead {
 		t.Fatalf("dead pid: want confirmed dead, got %d", got)
+	}
+
+	// New-format corpse with stale boot time.
+	writePIDFile(t, "99999999 12345678")
+	if got := ProbeDaemonState(); got != DaemonProbeConfirmedDead {
+		t.Fatalf("new-format corpse: want confirmed dead, got %d", got)
 	}
 }
 
 func TestProbeDaemonStateForeignAndOwnedProcesses(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("comm check is linux-only")
+		t.Skip("boot-time ownership is linux-only")
 	}
 
 	dir := t.TempDir()
-	pids := t.TempDir()
+	setTestPIDPath(t, filepath.Join(dir, "minion.pid"))
 
 	foreign := exec.Command("sleep", "60")
 	if err := foreign.Start(); err != nil {
@@ -60,29 +99,62 @@ func TestProbeDaemonStateForeignAndOwnedProcesses(t *testing.T) {
 	}
 	defer func() { _ = foreign.Process.Kill(); _, _ = foreign.Process.Wait() }()
 
-	if err := os.WriteFile(filepath.Join(pids, "foreign.pid"), []byte(strconv.Itoa(foreign.Process.Pid)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	pidPath := filepath.Join(pids, "foreign.pid")
-	setTestPIDPath(t, pidPath)
-	if got := ProbeDaemonState(); got != DaemonProbeConfirmedDead {
-		t.Fatalf("foreign process: want confirmed dead, got %d", got)
-	}
-
-	fake := filepath.Join(dir, "minion")
-	if out, err := exec.Command("cp", "/usr/bin/sleep", fake).CombinedOutput(); err != nil {
-		t.Skipf("cannot copy sleep: %v: %s", err, out)
-	}
-	daemon := exec.Command(fake, "60")
-	if err := daemon.Start(); err != nil {
-		t.Skipf("cannot start fake minion: %v", err)
-	}
-	defer func() { _ = daemon.Process.Kill(); _, _ = daemon.Process.Wait() }()
-
-	if err := os.WriteFile(PIDPath, []byte(strconv.Itoa(daemon.Process.Pid)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	// New format with the CORRECT boot time: the recorded instance is alive.
+	writePIDFile(t, strconv.Itoa(foreign.Process.Pid)+" "+bootTimeOf(t, foreign.Process.Pid))
 	if got := ProbeDaemonState(); got != DaemonProbeAlive {
-		t.Fatalf("process named 'minion': want alive, got %d", got)
+		t.Fatalf("recorded, alive instance: want alive, got %d", got)
+	}
+
+	// New format with a WRONG boot time: PID reused or forged.
+	writePIDFile(t, strconv.Itoa(foreign.Process.Pid)+" 1")
+	if got := ProbeDaemonState(); got != DaemonProbeConfirmedDead {
+		t.Fatalf("boot-time mismatch: want confirmed dead, got %d", got)
+	}
+
+	// Legacy format of a live process: record unfalsified, conservative.
+	writePIDFile(t, strconv.Itoa(foreign.Process.Pid))
+	if got := ProbeDaemonState(); got != DaemonProbeAlive {
+		t.Fatalf("legacy live record: want alive, got %d", got)
+	}
+}
+
+func TestProbeDaemonStateZombieIsDead(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("zombie detection is linux-only")
+	}
+
+	dir := t.TempDir()
+	setTestPIDPath(t, filepath.Join(dir, "minion.pid"))
+
+	// Start a child, kill it, and deliberately never reap it: it stays a
+	// zombie for as long as this test process exists.
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Skipf("cannot start sleep: %v", err)
+	}
+	pid := child.Process.Pid
+	if err := child.Process.Kill(); err != nil {
+		t.Skipf("cannot kill child: %v", err)
+	}
+	// Intentionally no Wait(): the child stays "Z" in /proc.
+	time.Sleep(300 * time.Millisecond) // let the kill settle into 'Z'
+
+	// New format, zombie: confirmed dead even though the PID still exists.
+	writePIDFile(t, strconv.Itoa(pid)+" "+bootTimeOf(t, pid))
+	if got := ProbeDaemonState(); got != DaemonProbeConfirmedDead {
+		t.Fatalf("zombie: want confirmed dead, got %d", got)
+	}
+	// Reap to clean up after ourselves.
+	_, _ = child.Process.Wait()
+}
+
+func TestUnsupportedPlatformNeverClassifiesDead(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only semantics")
+	}
+	setTestPIDPath(t, filepath.Join(t.TempDir(), "minion.pid"))
+	writePIDFile(t, "123456 999")
+	if got := ProbeDaemonState(); got != DaemonProbeUnsupported {
+		t.Fatalf("windows: want unsupported, got %d", got)
 	}
 }

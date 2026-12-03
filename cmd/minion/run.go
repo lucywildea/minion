@@ -56,7 +56,10 @@ If key=value assignments are provided, it runs an ephemeral minion synchronously
 		checkPIDLock()
 
 		if detached {
-			runDetached()
+			if !runDetached() {
+				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup."))
+				os.Exit(1)
+			}
 			return nil
 		}
 
@@ -146,13 +149,40 @@ func checkPIDLock() {
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Daemon is already running."))
 		os.Exit(1)
 	}
+	// Uncertainty with a pid file present means we cannot prove the old
+	// daemon is gone (unreadable/unclassifiable record). Starting a second
+	// master would erase the live worker's job rows; refuse instead.
+	if config.ProbeDaemonState() == config.DaemonProbeUncertain && config.PIDFilePresent() {
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Cannot verify the state of a recorded daemon: the PID file exists but is unreadable. Refusing to start a second scheduler.")) 
+		os.Exit(1)
+	}
 }
 
 func isDaemonRunning() bool {
 	return config.DaemonRunning()
 }
 
-func runDetached() {
+// selfBootTime reads this process's own /proc start time so the PID file
+// can record (pid, bootTime) pairs: the probe later proves ownership via
+// that pair instead of guessing from the binary name.
+func selfBootTime() string {
+	raw, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		return ""
+	}
+	s := string(raw)
+	close := strings.LastIndex(s, ")")
+	if close < 0 || close+2 >= len(s) {
+		return ""
+	}
+	fields := strings.Fields(s[close+2:])
+	if len(fields) < 20 {
+		return ""
+	}
+	return fields[19]
+}
+
+func runDetached() bool {
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Printf("Failed to get executable path: %v\n", err)
@@ -176,13 +206,28 @@ func runDetached() {
 		os.Exit(1)
 	}
 
-	// Wait up to 2 seconds for the background process to write the PID file
-	for i := 0; i < 20; i++ {
-		if _, err := os.Stat(config.PIDPath); err == nil {
-			break
+	// Wait until the freshly started child writes its own PID file AND the
+	// probe confirms that child is alive — a stale PID file left by a
+	// crash must never be accepted as proof of readiness. A child that
+	// boots with an empty fleet and idle-exits is also a success: it ran,
+	// then finished normally.
+	everAlive := false
+	for i := 0; i < 100; i++ {
+		state := config.ProbeDaemonState()
+		if state == config.DaemonProbeAlive {
+			return true
+		}
+		if everAlive && !config.PIDFilePresent() {
+			// It was alive and has since cleaned up its PID file: the
+			// scheduler booted and exited normally (empty fleet).
+			return true
+		}
+		if config.PIDFilePresent() {
+			everAlive = everAlive || state == config.DaemonProbeAlive
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	return false
 }
 
 func queueMinionRun(filename string) {
@@ -220,7 +265,10 @@ func queueMinionRun(filename string) {
 	fmt.Printf("%s\n", successStyle.Render(fmt.Sprintf("Running %s...", displayName)))
 
 	if !isDaemonRunning() {
-		runDetached()
+		if !runDetached() {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup. The queued run stays queued and will execute on the next successful start."))
+			os.Exit(1)
+		}
 	}
 }
 
@@ -253,7 +301,11 @@ func logMessage(level, minionName, msg string) {
 }
 
 func runDaemon() {
-	if err := os.WriteFile(config.PIDPath, []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
+	pidRecord := fmt.Sprintf("%d", os.Getpid())
+	if bootTime := selfBootTime(); bootTime != "" {
+		pidRecord = fmt.Sprintf("%d %s", os.Getpid(), bootTime)
+	}
+	if err := os.WriteFile(config.PIDPath, []byte(pidRecord), 0644); err != nil {
 		fmt.Printf("Warning: Failed to write PID file: %v\n", err)
 	}
 	defer os.Remove(config.PIDPath)

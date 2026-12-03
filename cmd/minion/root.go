@@ -16,11 +16,14 @@ var rootCmd = &cobra.Command{
 	Short:   "Minion is an AI web monitoring agent",
 	Version: "4.6.0",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// The `run` command family (foreground daemon, `run -d`, queued
-		// runs) restores daemon aliveness itself; reconciling there would
-		// clear the flags in the boot window and break the TUI toggle
-		// path, which sets a flag and then spawns `run -d`.
-		if cmd.Name() == "run" {
+		// The `run` family skips reconciliation ONLY when it was spawned
+		// inside a coordinated flag-write + boot window: the detached
+		// daemon child (up's boot) or a TUI toggle that has already
+		// reconciled and set a fresh flag before spawning `run -d`. A
+		// user-invoked `run`, `run -d`, `run <file>`, or inline run still
+		// reconciles: it either starts a daemon that must see truth, or
+		// is an ordinary observing command.
+		if cmd.Name() == "run" && (daemonSpawnedByDetach() || spawnedByTransition()) {
 			return nil
 		}
 		// Show truth no matter what: before any command, if the scheduler

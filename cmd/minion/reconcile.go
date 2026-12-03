@@ -3,7 +3,6 @@ package minion
 import (
 	"fmt"
 	"os"
-	"runtime"
 
 	"minion/internal/config"
 	"minion/internal/store"
@@ -14,53 +13,53 @@ import (
 // stale PID file and clear the very flags that justify its own startup.
 const daemonSpawnedEnv = "MINION_DAEMON_SPAWNED"
 
+// transitionEnv marks a `run` process spawned by a flag-writing path (the
+// TUI toggles) that has already reconciled and is about to legitimize a
+// fresh flag; reconciling between the flag write and the daemon boot would
+// undo it.
+const transitionEnv = "MINION_TRANSITION"
+
 // daemonSpawnedByDetach reports whether this process is the detached daemon
 // child spawned by runDetached.
 func daemonSpawnedByDetach() bool {
 	return os.Getenv(daemonSpawnedEnv) == "1"
 }
 
+// spawnedByTransition reports whether this process was spawned by a
+// flag-writing parent inside its own coordinated write+boot window.
+func spawnedByTransition() bool {
+	return os.Getenv(transitionEnv) == "1"
+}
+
 // reconcileStaleSchedules enforces one rule on the DB:
 //
 //	is_active = 1  <=>  the scheduler daemon is running and will execute it
 //
-// It flips scheduled flags to Down only on confirmed daemon death (the PID
-// file maps to a vanished process or to a program that is not a minion
-// binary); anything unreadable or otherwise unverifiable is left alone.
-// Orphaned active_jobs rows (a job killed mid-run) are cleared on the same
-// evidence, since nothing can be Running while the scheduler is dead.
-// Nothing is deleted: schedules live in the YAML files, and an explicit
-// `minion up <name>` re-adds the schedule from there. Chain inbox data is
-// never touched.
+// It clears orphaned active_jobs rows and flips scheduled flags to Down on
+// confirmed daemon death only (the PID file maps to a vanished process, a
+// zombie, or a process whose boot time mismatches the record); anything
+// unreadable or otherwise unverifiable is left alone. Nothing is deleted:
+// schedules live in the YAML files, and an explicit `minion up <name>`
+// re-adds the schedule from there. Chain inbox data is never touched.
 func reconcileStaleSchedules(dbStore *store.Store, probe func() config.DaemonProbe) (int, error) {
-	// The probe can only classify on Linux: Windows returns EWINDOWed for
-	// every Signal(0) and darwin lacks the /proc ownership evidence used to
-	// confirm a foreign PID. Elsewhere: never clear anything.
-	if runtime.GOOS != "linux" {
-		return 0, nil
-	}
-
-	active, err := dbStore.GetActiveMinions()
-	if err != nil || len(active) == 0 {
-		return 0, nil
-	}
-
 	if probe() != config.DaemonProbeConfirmedDead {
 		return 0, nil
 	}
 
 	// Nothing can be running while the scheduler is dead. A mid-run crash
 	// leaves an active_jobs row that `list` would otherwise prefer for its
-	// Running display forever.
+	// Running display forever — including one-shot jobs with no schedule.
 	_ = dbStore.ClearActiveJobs()
 
 	reverted := 0
-	for name, isActive := range active {
-		if !isActive {
-			continue
-		}
-		if err := dbStore.SetMinionStatus(name, false); err == nil {
-			reverted++
+	if active, err := dbStore.GetActiveMinions(); err == nil {
+		for name, isActive := range active {
+			if !isActive {
+				continue
+			}
+			if err := dbStore.SetMinionStatus(name, false); err == nil {
+				reverted++
+			}
 		}
 	}
 
@@ -68,19 +67,25 @@ func reconcileStaleSchedules(dbStore *store.Store, probe func() config.DaemonPro
 }
 
 // runReconcile opens the state DB and reconciles stale schedules. It is
-// best-effort by design: every failure is swallowed so reconciliation can
-// never break the actual command the user ran. The scheduler lock is held
-// while probing and flipping so this can never race a concurrent `up` or
-// TUI toggle that has just written a flag and is booting the daemon.
+// best-effort by design: reconciliation can never break the command the
+// user ran. Locking rules:
+//   - lock held by a legitimate writer (up / TUI toggle mid transition):
+//     stand down silently — that writer is about to legitimize fresh flags;
+//   - lock file unopenable: coordination is impossible; warn loudly on
+//     stderr, then proceed on probe evidence alone.
 func runReconcile() {
-	if daemonSpawnedByDetach() {
+	if daemonSpawnedByDetach() || spawnedByTransition() {
 		return
 	}
-	unlock, err := config.LockScheduler()
+
+	unlock, acquired, err := config.TryLockScheduler()
 	if err != nil {
-		return
+		fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; proceeding without coordination.")
+	} else if !acquired {
+		return // another process is mid write+boot: do not interfere
+	} else {
+		defer unlock()
 	}
-	defer unlock()
 
 	dbStore, err := store.InitStore(config.DBPath)
 	if err != nil {

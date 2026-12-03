@@ -9,8 +9,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -150,43 +148,8 @@ func checkPIDLock() {
 	}
 }
 
-// processMatchesFile reports whether the process behind pid is actually a
-// minion. On Linux we read /proc/<pid>/comm; a stale PID file whose number
-// was reused by a different program must not fake a running daemon.
-// A transient read error is treated conservatively as "alive" so we never
-// clear schedules while a real daemon is racing to write its PID.
-func processMatchesFile(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	commPath := fmt.Sprintf("/proc/%d/comm", pid)
-	comm, err := os.ReadFile(commPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false // process is gone
-		}
-		return true // unreadable: assume alive, never flip on uncertainty
-	}
-	return strings.HasPrefix(strings.TrimSpace(string(comm)), "minion")
-}
-
 func isDaemonRunning() bool {
-	if pidBytes, err := os.ReadFile(config.PIDPath); err == nil {
-		pidStr := strings.TrimSpace(string(pidBytes))
-		if pid, err := strconv.Atoi(pidStr); err == nil {
-			if process, err := os.FindProcess(pid); err == nil {
-				if err := process.Signal(syscall.Signal(0)); err == nil {
-					// On Linux, verify the PID actually belongs to a
-					// minion process before trusting it.
-					if runtime.GOOS == "linux" && !processMatchesFile(pid) {
-						return false
-					}
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return config.DaemonRunning()
 }
 
 func runDetached() {

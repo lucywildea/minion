@@ -909,35 +909,43 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.syncBuilderViewport()
 				}
 					case key.Matches(msg, m.keys.Toggle):
-						if len(m.minions) > 0 {
-							selected := m.minions[m.cursor]
-							if selected.Enabled != nil && !*selected.Enabled {
-								return m, nil
-							}
-							if m.db != nil {
-								currentState := m.db.GetMinionStatus(selected.Filename)
-								newState := !currentState
-								_ = m.db.SetMinionStatus(selected.Filename, newState)
-								
-								if newState {
-									m.upCount++
-									if !m.daemonRunning {
-										c := exec.Command(os.Args[0], "run", "-d")
-										_ = c.Run()
-										m.daemonRunning = true
-									}
-								} else {
-									m.upCount--
-									if m.upCount <= 0 && m.daemonRunning {
-										c := exec.Command(os.Args[0], "down")
-										_ = c.Run()
-										m.daemonRunning = false
-									}
+							if len(m.minions) > 0 {
+								selected := m.minions[m.cursor]
+								if selected.Enabled != nil && !*selected.Enabled {
+									return m, nil
 								}
-							}
-							return m, nil
-						}
-			case key.Matches(msg, m.keys.Enter):
+								if m.db != nil {
+									// Hold the scheduler lock while the flag is
+									// written and the daemon is spawned: a
+									// concurrent reconcile must not clear the flag
+									// this toggle just set.
+									unlock, lockErr := config.LockScheduler()
+									currentState := m.db.GetMinionStatus(selected.Filename)
+									newState := !currentState
+									_ = m.db.SetMinionStatus(selected.Filename, newState)
+
+									if newState {
+										m.upCount++
+										if !m.daemonRunning {
+											c := exec.Command(os.Args[0], "run", "-d")
+											_ = c.Run()
+											m.daemonRunning = true
+										}
+									} else {
+										m.upCount--
+										if m.upCount <= 0 && m.daemonRunning {
+											c := exec.Command(os.Args[0], "down")
+											_ = c.Run()
+											m.daemonRunning = false
+										}
+									}
+									if lockErr == nil {
+										unlock()
+									}
+									}
+									return m, nil
+									}
+									case key.Matches(msg, m.keys.Enter):
 				if len(m.minions) > 0 {
 					m.focusFilename = m.minions[m.cursor].Filename
 					m.state = stateDetail
@@ -1099,6 +1107,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 									return m, nil
 								}
 								if m.db != nil {
+									// Same guard as the detail view toggle:
+									// fence the flag write + daemon spawn
+									// against a concurrent reconcile.
+									unlock, lockErr := config.LockScheduler()
 									currentState := m.db.GetMinionStatus(selected.Filename)
 									newState := !currentState
 									_ = m.db.SetMinionStatus(selected.Filename, newState)
@@ -1116,6 +1128,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 											_ = c.Run()
 											m.daemonRunning = false
 										}
+									}
+									if lockErr == nil {
+										unlock()
 									}
 								}
 								return m, nil
@@ -1266,11 +1281,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.isBlinking && m.charTick >= m.blinkEnd {
 			m.isBlinking = false
 		}
-		if _, err := os.Stat(config.PIDPath); err == nil {
-			m.daemonRunning = true
-		} else {
-			m.daemonRunning = false
-		}
+		m.daemonRunning = config.DaemonRunning()
 		
 		return m, tickActiveJobs()
 	}

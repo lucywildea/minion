@@ -15,6 +15,13 @@ var rootCmd = &cobra.Command{
 	Use:     "minion",
 	Short:   "Minion is an AI web monitoring agent",
 	Version: "4.6.0",
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		// Show truth no matter what: before any command, if the scheduler
+		// daemon is dead, previously scheduled minions are reverted to
+		// Down so the DB can never claim Up while nothing will run.
+		runReconcile()
+		return nil
+	},
 	Run: func(cmd *cobra.Command, args []string) {
 		config.LoadEnv()
 		tui.Start()

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,18 +144,30 @@ func writeInlineResults(w io.Writer, items []types.Item) error {
 }
 
 func checkPIDLock() {
-	if pidBytes, err := os.ReadFile(config.PIDPath); err == nil {
-		pidStr := strings.TrimSpace(string(pidBytes))
-		if pid, err := strconv.Atoi(pidStr); err == nil {
-			if process, err := os.FindProcess(pid); err == nil {
-				// On Unix, FindProcess always succeeds. Sending signal 0 checks if it's alive.
-				if err := process.Signal(syscall.Signal(0)); err == nil {
-					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Daemon is already running."))
-					os.Exit(1)
-				}
-			}
-		}
+	if isDaemonRunning() {
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Daemon is already running."))
+		os.Exit(1)
 	}
+}
+
+// processMatchesFile reports whether the process behind pid is actually a
+// minion. On Linux we read /proc/<pid>/comm; a stale PID file whose number
+// was reused by a different program must not fake a running daemon.
+// A transient read error is treated conservatively as "alive" so we never
+// clear schedules while a real daemon is racing to write its PID.
+func processMatchesFile(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	commPath := fmt.Sprintf("/proc/%d/comm", pid)
+	comm, err := os.ReadFile(commPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false // process is gone
+		}
+		return true // unreadable: assume alive, never flip on uncertainty
+	}
+	return strings.HasPrefix(strings.TrimSpace(string(comm)), "minion")
 }
 
 func isDaemonRunning() bool {
@@ -163,6 +176,11 @@ func isDaemonRunning() bool {
 		if pid, err := strconv.Atoi(pidStr); err == nil {
 			if process, err := os.FindProcess(pid); err == nil {
 				if err := process.Signal(syscall.Signal(0)); err == nil {
+					// On Linux, verify the PID actually belongs to a
+					// minion process before trusting it.
+					if runtime.GOOS == "linux" && !processMatchesFile(pid) {
+						return false
+					}
 					return true
 				}
 			}
@@ -179,6 +197,7 @@ func runDetached() {
 	}
 
 	cmd := exec.Command(exe, "run")
+	cmd.Env = append(os.Environ(), daemonSpawnedEnv+"=1")
 	setSysProcAttr(cmd)
 
 	logFile, err := os.OpenFile(config.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)

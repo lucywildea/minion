@@ -97,10 +97,13 @@ Usage:
 		if !isDaemonRunning() {
 			if !runDetached() {
 				// The daemon never confirmed readiness: do not report a
-				// successful activation, and restore the pre-up flag state.
+				// successful activation, and flip the touched minions
+				// Down. No boot proof means no scheduler is scheduling
+				// anything, so honest-Down beats restoring a possibly
+				// stale Up that no later reconcile could verify anyway.
 				for _, t := range touched {
-					_ = dbStore.SetMinionStatus(t.name, t.prior)
-					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup; %s was not scheduled (restored to its previous state).", t.display)))
+					_ = dbStore.SetMinionStatus(t.name, false)
+					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup; %s was not scheduled. Use `minion up` to re-enable.", t.display)))
 				}
 				os.Exit(1)
 			}

@@ -206,27 +206,63 @@ func runDetached() bool {
 		os.Exit(1)
 	}
 
-	// Wait until the freshly started child writes its own PID file AND the
-	// probe confirms that child is alive — a stale PID file left by a
-	// crash must never be accepted as proof of readiness. A child that
-	// boots with an empty fleet and idle-exits is also a success: it ran,
-	// then finished normally.
-	everAlive := false
-	for i := 0; i < 100; i++ {
-		state := config.ProbeDaemonState()
-		if state == config.DaemonProbeAlive {
-			return true
-		}
-		if everAlive && !config.PIDFilePresent() {
-			// It was alive and has since cleaned up its PID file: the
-			// scheduler booted and exited normally (empty fleet).
-			return true
-		}
-		if config.PIDFilePresent() {
-			everAlive = everAlive || state == config.DaemonProbeAlive
+	// Wait until the freshly started child proves it booted. The daemon
+	// writes its PID file and an ack record (<pid> <bootTime>) at startup;
+	// the pid file can be transient, while the ack persists for the parent
+	// to read. An ack of "<pid> <bootTime> done" means the daemon finished
+	// its first empty-fleet loop and exited normally — a bare ack without
+	// the marker with the PID file gone means the child died mid-boot (its
+	// deferred cleanup removed the PID file) and must NOT count as
+	// success. Success:
+	//   - the ack's record matches the live PID file and the probe says
+	//     alive (owned daemon, boot complete);
+	//   - or the ack carries the done marker and the PID file is gone
+	//     (booted, empty fleet, normal idle exit).
+	// A foreign instance's pid record never counts as ready: our child's
+	// ack must match it.
+	_ = os.Remove(config.AckPath) // clear stale acks from earlier boots
+	// NOTE: a bare ack + alive-but-mismatched record (a foreign instance
+	// clobbering the PID file) keeps waiting: the child republishes its
+	// record or the parent times out and flips touched minions Down.
+	pollCap := 300 // ~30s, wide enough for slow boots (large masks.yaml)
+	for i := 0; i < pollCap; i++ {
+		ackBytes, _ := os.ReadFile(config.AckPath)
+		ackRecord := strings.TrimSpace(string(ackBytes))
+		pidBytes, _ := os.ReadFile(config.PIDPath)
+		pidRecord := strings.TrimSpace(string(pidBytes))
+		if ackRecord != "" {
+			ackFields := strings.Fields(ackRecord)
+			ackBase, ackDone := ackRecord, false
+			if len(ackFields) == 3 && ackFields[2] == "done" {
+				ackBase = ackFields[0] + " " + ackFields[1]
+				ackDone = true
+			}
+			if pidRecord == ackBase {
+				if config.ProbeDaemonState() == config.DaemonProbeAlive {
+					_ = os.Remove(config.AckPath)
+					return true
+				}
+				if config.ProbeDaemonState() == config.DaemonProbeConfirmedDead {
+					// Acked and now provably dead: mid-boot death.
+					_ = os.Remove(config.AckPath)
+					return false
+				}
+			}
+			if ackDone && !config.PIDFilePresent() {
+				// Child acked and completed a normal empty-fleet exit.
+				_ = os.Remove(config.AckPath)
+				return true
+			}
+			if !ackDone && !config.PIDFilePresent() {
+				// Acked but the PID file vanished without the done
+				// marker: the child died mid-boot.
+				_ = os.Remove(config.AckPath)
+				return false
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	_ = os.Remove(config.AckPath)
 	return false
 }
 
@@ -308,6 +344,10 @@ func runDaemon() {
 	if err := os.WriteFile(config.PIDPath, []byte(pidRecord), 0644); err != nil {
 		fmt.Printf("Warning: Failed to write PID file: %v\n", err)
 	}
+	// Boot handshake: the parent that spawned us waits for this record. It
+	// is deliberately NOT removed here — even an idle-exit within the
+	// first tick leaves evidence that a daemon booted and finished.
+	_ = os.WriteFile(config.AckPath, []byte(pidRecord), 0600)
 	defer os.Remove(config.PIDPath)
 
 	timeStr := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(time.Now().Format("2006-01-02 15:04:05"))
@@ -360,6 +400,11 @@ func runDaemon() {
 				activeMinions, _ := dbStore.GetActiveMinions()
 				chainCount, _ := dbStore.GetChainDataCount()
 				if len(activeJobs) == 0 && len(activeMinions) == 0 && chainCount == 0 {
+					// Normal idle exit: mark the boot-ack so the parent
+					// that spawned us can tell this apart from a mid-boot
+					// death (which leaves the ack without the marker).
+					// Written before the deferred PID-file removal.
+					_ = os.WriteFile(config.AckPath, []byte(pidRecord+" done"), 0600)
 					return
 				}
 			}

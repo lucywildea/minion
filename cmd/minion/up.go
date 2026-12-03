@@ -45,10 +45,32 @@ Usage:
 
 		// Hold the scheduler lock from the first flag write through the
 		// daemon boot: a concurrent reconcile must not clear a flag that a
-		// just-booted daemon is about to legitimize.
+		// just-booted daemon is about to legitimize. An UNOPENABLE lock is a
+		// hard refusal — a writer without coordination must fail before
+		// changing state, not proceed unfenced.
 		unlock, lockErr := config.LockScheduler()
-		if lockErr == nil {
-			defer unlock()
+		if lockErr != nil {
+			fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; declining to schedule (coordination is impossible).")
+			os.Exit(1)
+		}
+		defer unlock()
+
+		// Re-reconcile INSIDE the lock: the daemon may have died between the
+		// pre-run hook and this lock acquisition, and the flag writes below
+		// must not resurrect schedules from before that death.
+		if reverted, _ := reconcileStaleSchedules(dbStore, config.ProbeDaemonState); reverted > 0 {
+			fmt.Fprintln(os.Stderr,
+				fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
+		}
+
+		// Preflight the daemon log before touching any flags: a parent that
+		// cannot open the log would otherwise exit after the flag writes and
+		// leave freshly written Up flags behind with no daemon to run them.
+		if f, err := os.OpenFile(config.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666); err != nil {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon log is not writable (%v); nothing was scheduled.", err)))
+			os.Exit(1)
+		} else {
+			f.Close()
 		}
 
 		var touched []struct {
@@ -94,9 +116,19 @@ Usage:
 			os.Exit(1)
 		}
 
-		if !isDaemonRunning() {
-			if !runDetached() {
-				// The daemon never confirmed readiness: do not report a
+		if !config.DaemonOwnerProven() {
+			outcome := runDetached()
+			if outcome == bootAlreadyRunning {
+				// A live master surfaced between the readiness check and
+				// the boot: the flags just written are its authority to
+				// run them (it re-reads the fleet next tick). Keep them.
+				for _, t := range touched {
+					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render(fmt.Sprintf("%s is Up (running scheduler adopted the change)", t.display)))
+				}
+				return
+			}
+			if outcome != bootOK {
+				// The daemon never proved a boot: do not report a
 				// successful activation, and flip the touched minions
 				// Down. No boot proof means no scheduler is scheduling
 				// anything, so honest-Down beats restoring a possibly
@@ -112,7 +144,7 @@ Usage:
 		for _, t := range touched {
 			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render(fmt.Sprintf("%s is Up", t.display)))
 		}
-		},
+	},
 }
 
 func init() {

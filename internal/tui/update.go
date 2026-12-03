@@ -11,13 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/joho/godotenv"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/joho/godotenv"
 
 	"minion/internal/config"
 )
@@ -38,9 +38,10 @@ var logChan chan string
 // hook enforces — a dead scheduler cannot leave Up rows behind — right
 // before the TUI flips a flag and spawns a daemon. A TUI that stayed open
 // across a crash must not resurrect stale schedules when it legitimizes a
-// new boot.
+// new boot. It must run INSIDE the scheduler lock (the caller holds it),
+// so a concurrent CLI activation is fenced against this repair.
 func (m *model) reconcileBeforeTransition() {
-	if m.db == nil || config.ProbeDaemonState() != config.DaemonProbeConfirmedDead {
+	if m.db == nil || !config.DaemonVerifiedDead() {
 		return
 	}
 	_ = m.db.ClearActiveJobs()
@@ -51,6 +52,125 @@ func (m *model) reconcileBeforeTransition() {
 			}
 		}
 	}
+}
+
+// userNotice surfaces a declination or rollback in the log viewport the
+// same way daemon log lines arrive (logMsg's Update path).
+func (m *model) userNotice(text string) {
+	m.logContent += text + "\n"
+	m.logViewport.SetContent(m.logContent)
+	m.logViewport.GotoBottom()
+}
+
+// lockedTransition runs fn while holding the scheduler lock, so the TUI
+// toggle and the CLI use the same serialized reconcile-and-change window.
+// It retries a bounded few seconds for interactive comfort; if the lock
+// stays busy (a CLI boot window), nothing is changed and false is
+// returned — uncertainty preserves existing schedules.
+func (m *model) lockedTransition(fn func()) bool {
+	var unlock func()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		u, acquired, err := config.TryLockScheduler()
+		if err == nil && acquired {
+			unlock = u
+			break
+		}
+		if err != nil {
+			// Coordination impossible: refuse destructive changes.
+			m.userNotice("Scheduler lock unavailable; toggle declined.")
+			return false
+		}
+		if time.Now().After(deadline) {
+			m.userNotice("Scheduler busy (a CLI activation is in progress); toggle declined.")
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	defer unlock()
+	fn()
+	return true
+}
+
+// exitCodeOf classifies a c.Run() error into the child's numeric exit code
+// (-2 = never ran).
+func exitCodeOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		code := ee.ExitCode()
+		if code < 0 {
+			return 1 // signaled / killed
+		}
+		return code
+	}
+	return -2
+}
+
+// tuiEnsureScheduler guarantees (or honestly fails) a serving scheduler,
+// using FRESH liveness under the held lock — never the cached flag. The
+// spawned `run -d` carries explicit outcome semantics (0 = boot, 3 =
+// adopted by a proven owner, anything else = failure).
+func (m *model) tuiEnsureScheduler() bool {
+	if config.DaemonOwnerProven() {
+		m.daemonRunning = true
+		return true
+	}
+	c := exec.Command(os.Args[0], "run", "-d")
+	c.Env = append(os.Environ(), "MINION_TRANSITION=1")
+	code := exitCodeOf(c.Run())
+	if code == 0 || code == 3 {
+		m.daemonRunning = true
+		return true
+	}
+	m.daemonRunning = false
+	if code > 0 {
+		m.userNotice(fmt.Sprintf("Scheduler daemon failed to start (exit %d); nothing was scheduled.", code))
+	} else {
+		m.userNotice("Scheduler daemon failed to start; nothing was scheduled.")
+	}
+	return false
+}
+
+// tuiToggle flips one minion's schedule flag under the scheduler lock with
+// the same reconcile-and-boot rules the CLI uses; on a failed boot the flip
+// is rolled back so a false Up never survives.
+func (m *model) tuiToggle(filename string) {
+	m.lockedTransition(func() {
+		m.reconcileBeforeTransition()
+		currentState := m.db.GetMinionStatus(filename)
+		newState := !currentState
+		_ = m.db.SetMinionStatus(filename, newState)
+		if newState {
+			m.upCount++
+			if !m.tuiEnsureScheduler() {
+				_ = m.db.SetMinionStatus(filename, currentState)
+				m.upCount--
+				m.userNotice("Toggle reverted: the scheduler did not start.")
+			}
+		} else {
+			m.upCount--
+			if m.upCount <= 0 && config.DaemonOwnerProven() {
+				c := exec.Command(os.Args[0], "down")
+				_ = c.Run()
+				m.daemonRunning = false
+			}
+		}
+	})
+}
+
+// tuiQueueRun queues a one-shot run and ensures an executor exists using
+// fresh liveness; a failed spawn is surfaced in the log viewport instead of
+// silently stranding the queued run.
+func (m *model) tuiQueueRun(filename string) {
+	m.lockedTransition(func() {
+		m.reconcileBeforeTransition()
+		_ = m.db.QueueRun(filename)
+		if !m.tuiEnsureScheduler() {
+			m.userNotice("The run stays queued and will execute on the next successful scheduler start.")
+		}
+	})
 }
 
 func listenForLogs(c chan string) tea.Cmd {
@@ -68,10 +188,14 @@ func listenForLogs(c chan string) tea.Cmd {
 
 func (m *model) syncBuilderViewport() {
 	w := m.width - 4
-	if w < 10 { w = 10 }
+	if w < 10 {
+		w = 10
+	}
 
 	_, contentH := contentHeight(m.mainH)
-	if contentH < 3 { contentH = 3 }
+	if contentH < 3 {
+		contentH = 3
+	}
 	m.builderViewport.Width = w
 	m.builderViewport.Height = contentH
 
@@ -106,7 +230,9 @@ func (m *model) syncBuilderViewport() {
 func (m *model) updateListOffset() {
 	_, contentH := contentHeight(m.mainH)
 	avail := contentH - 2
-	if avail < 1 { avail = 1 }
+	if avail < 1 {
+		avail = 1
+	}
 	if m.cursor < m.listOffset {
 		m.listOffset = m.cursor
 	} else if m.cursor >= m.listOffset+avail {
@@ -166,53 +292,61 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if m.editMode {
 			row := m.builderRows[m.builderCursor]
-			
-				if m.addStepMode {
-					if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, key.NewBinding(key.WithKeys("tab"))) {
-						sugs, _ := getSuggestions(true, "", "", m.textInput.Value())
-						if len(sugs) > 0 {
-							m.textInput.SetValue(sugs[0])
-							m.textInput.SetCursor(len(sugs[0]))
-						}
-						m.syncBuilderViewport()
-						return m, tea.Batch(cmds...)
+
+			if m.addStepMode {
+				if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, key.NewBinding(key.WithKeys("tab"))) {
+					sugs, _ := getSuggestions(true, "", "", m.textInput.Value())
+					if len(sugs) > 0 {
+						m.textInput.SetValue(sugs[0])
+						m.textInput.SetCursor(len(sugs[0]))
 					}
+					m.syncBuilderViewport()
+					return m, tea.Batch(cmds...)
+				}
 
 				var tiCmd tea.Cmd
 				m.textInput, tiCmd = m.textInput.Update(msg)
 				cmds = append(cmds, tiCmd)
-				
-				if keyMsg, ok := msg.(tea.KeyMsg); ok {
-						if key.Matches(keyMsg, key.NewBinding(key.WithKeys("enter"))) {
-							val := strings.ToLower(strings.TrimSpace(m.textInput.Value()))
-							
-							// Auto-select top suggestion if the input isn't exact
-							sugs, isStrict := getSuggestions(true, "", "", val)
-							if len(sugs) > 0 && isStrict {
-								isExact := false
-								for _, s := range sugs {
-									if s == val {
-										isExact = true
-										break
-									}
-								}
-								if !isExact {
-									val = sugs[0]
-								}
-							}
 
-							var newStep Step
-							switch val {
-							case "when": newStep = &WhenStep{}
-							case "from": newStep = &FromStep{Sources: []config.Source{{}}}
-							case "keep": newStep = &KeepStep{}
-							case "ignore": newStep = &IgnoreStep{}
-							case "do": newStep = &DoStep{}
-							case "tell": newStep = &TellStep{}
-							case "report": newStep = &ReportStep{}
-							case "settings": newStep = &SettingsStep{Settings: config.Settings{Timeout: 15, Delay: 2}}
+				if keyMsg, ok := msg.(tea.KeyMsg); ok {
+					if key.Matches(keyMsg, key.NewBinding(key.WithKeys("enter"))) {
+						val := strings.ToLower(strings.TrimSpace(m.textInput.Value()))
+
+						// Auto-select top suggestion if the input isn't exact
+						sugs, isStrict := getSuggestions(true, "", "", val)
+						if len(sugs) > 0 && isStrict {
+							isExact := false
+							for _, s := range sugs {
+								if s == val {
+									isExact = true
+									break
+								}
 							}
-						
+							if !isExact {
+								val = sugs[0]
+							}
+						}
+
+						var newStep Step
+						switch val {
+						case "when":
+							newStep = &WhenStep{}
+						case "from":
+							newStep = &FromStep{Sources: []config.Source{{}}}
+						case "keep":
+							newStep = &KeepStep{}
+						case "ignore":
+							newStep = &IgnoreStep{}
+						case "do":
+							newStep = &DoStep{}
+						case "tell":
+							newStep = &TellStep{}
+						case "report":
+							newStep = &ReportStep{}
+						case "settings":
+							newStep = &SettingsStep{Settings: config.Settings{Timeout: 15, Delay: 2}}
+						}
+
 						if newStep != nil {
 							insertIdx := m.builderRows[m.builderCursor].StepIndex + 1
 							if m.builderRows[m.builderCursor].StepIndex == -2 {
@@ -221,11 +355,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							m.builderData.Steps = append(m.builderData.Steps[:insertIdx],
 								append([]Step{newStep}, m.builderData.Steps[insertIdx:]...)...)
 							m.refreshBuilderRows()
-							
+
 							m.editMode = false
 							m.addStepMode = false
 							m.textInput.Blur()
-							
+
 							targetStepIndex := insertIdx
 							focused := false
 
@@ -299,130 +433,135 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.editMode = false
 						m.addStepMode = false
 						m.textInput.Blur()
-				}
+					}
 				}
 				m.syncBuilderViewport()
 				return m, tea.Batch(cmds...)
 			}
-			
+
 			if m.addSubItemField != "" {
-					if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, key.NewBinding(key.WithKeys("tab"))) {
+				if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, key.NewBinding(key.WithKeys("tab"))) {
+					var allSugs []string
+					if m.addSubItemField == "From" {
+						allSugs = []string{"url", "search", "minion", "command", "file"}
+					} else {
+						allSugs = []string{"ntfy", "discord", "http_request", "minion", "file"}
+					}
+					input := strings.ToLower(strings.TrimSpace(m.textInput.Value()))
+					var sugs []string
+					for _, s := range allSugs {
+						if strings.HasPrefix(s, input) {
+							sugs = append(sugs, s)
+						}
+					}
+					if len(sugs) > 0 {
+						m.textInput.SetValue(sugs[0])
+						m.textInput.SetCursor(len(sugs[0]))
+					}
+					m.syncBuilderViewport()
+					return m, tea.Batch(cmds...)
+				}
+
+				var tiCmd tea.Cmd
+				m.textInput, tiCmd = m.textInput.Update(msg)
+				cmds = append(cmds, tiCmd)
+
+				if keyMsg, ok := msg.(tea.KeyMsg); ok {
+					if key.Matches(keyMsg, key.NewBinding(key.WithKeys("enter"))) {
+						val := strings.ToLower(strings.TrimSpace(m.textInput.Value()))
+
 						var allSugs []string
 						if m.addSubItemField == "From" {
 							allSugs = []string{"url", "search", "minion", "command", "file"}
 						} else {
 							allSugs = []string{"ntfy", "discord", "http_request", "minion", "file"}
 						}
-						input := strings.ToLower(strings.TrimSpace(m.textInput.Value()))
-						var sugs []string
+						matched := ""
 						for _, s := range allSugs {
-							if strings.HasPrefix(s, input) {
-								sugs = append(sugs, s)
+							if s == val {
+								matched = s
+								break
+							}
+							if matched == "" && strings.HasPrefix(s, val) {
+								matched = s
 							}
 						}
-						if len(sugs) > 0 {
-							m.textInput.SetValue(sugs[0])
-							m.textInput.SetCursor(len(sugs[0]))
-						}
-						m.syncBuilderViewport()
-						return m, tea.Batch(cmds...)
-					}
-
-					var tiCmd tea.Cmd
-					m.textInput, tiCmd = m.textInput.Update(msg)
-					cmds = append(cmds, tiCmd)
-
-					if keyMsg, ok := msg.(tea.KeyMsg); ok {
-						if key.Matches(keyMsg, key.NewBinding(key.WithKeys("enter"))) {
-							val := strings.ToLower(strings.TrimSpace(m.textInput.Value()))
-
-							var allSugs []string
-							if m.addSubItemField == "From" {
-								allSugs = []string{"url", "search", "minion", "command", "file"}
-							} else {
-								allSugs = []string{"ntfy", "discord", "http_request", "minion", "file"}
-							}
-							matched := ""
-							for _, s := range allSugs {
-								if s == val {
-									matched = s
-									break
-								}
-								if matched == "" && strings.HasPrefix(s, val) {
-									matched = s
-								}
-							}
-							if matched == "" {
-								m.syncBuilderViewport()
-								return m, tea.Batch(cmds...)
-							}
-							val = matched
-
-							if m.addSubItemField == "From" {
-								step := m.builderData.Steps[m.addSubItemIdx]
-								switch val {
-								case "url": step.AddArrayItem("FromURL")
-								case "search": step.AddArrayItem("FromSearch")
-								case "command": step.AddArrayItem("FromCommand")
-								case "file": step.AddArrayItem("FromFile")
-								default: step.AddArrayItem("FromMinion")
-								}
-								fromStep := m.builderData.Steps[m.addSubItemIdx].(*FromStep)
-								m.refreshBuilderRows()
-
-								newTargetIdx := len(fromStep.Sources) - 1
-								for i, r := range m.builderRows {
-									if r.StepIndex == m.addSubItemIdx && r.TargetIndex == newTargetIdx && r.Type == rowStepField {
-										m.builderCursor = i
-										m.editMode = true
-										m.textInput.Reset()
-										m.textInput.Prompt = "> "
-										m.textInput.SetValue(r.Value)
-										m.textInput.Focus()
-										cmds = append(cmds, textinput.Blink)
-										break
-									}
-								}
-							} else {
-								step := m.builderData.Steps[m.addSubItemIdx]
-								step.AddArrayItem(m.addSubItemField)
-								var newTargetIdx int
-								if tellStep, ok := step.(*TellStep); ok {
-									newTargetIdx = len(tellStep.Targets) - 1
-									tellStep.Targets[newTargetIdx][val] = ""
-								} else if reportStep, ok := step.(*ReportStep); ok {
-									newTargetIdx = len(reportStep.Targets) - 1
-									reportStep.Targets[newTargetIdx][val] = ""
-								}
-								m.refreshBuilderRows()
-
-								for i, r := range m.builderRows {
-									if r.StepIndex == m.addSubItemIdx && r.TargetIndex == newTargetIdx && r.Type == rowStepField {
-										m.builderCursor = i
-										m.editMode = true
-										m.textInput.Reset()
-										m.textInput.Prompt = "> "
-										m.textInput.SetValue(r.Value)
-										m.textInput.Focus()
-										cmds = append(cmds, textinput.Blink)
-										break
-									}
-								}
-							}
-							m.addSubItemField = ""
-							m.addSubItemIdx = 0
+						if matched == "" {
 							m.syncBuilderViewport()
 							return m, tea.Batch(cmds...)
-						} else if keyMsg.Type == tea.KeyEsc {
-							m.editMode = false
-							m.addSubItemField = ""
-							m.addSubItemIdx = 0
-							m.textInput.Blur()
+						}
+						val = matched
+
+						if m.addSubItemField == "From" {
+							step := m.builderData.Steps[m.addSubItemIdx]
+							switch val {
+							case "url":
+								step.AddArrayItem("FromURL")
+							case "search":
+								step.AddArrayItem("FromSearch")
+							case "command":
+								step.AddArrayItem("FromCommand")
+							case "file":
+								step.AddArrayItem("FromFile")
+							default:
+								step.AddArrayItem("FromMinion")
+							}
+							fromStep := m.builderData.Steps[m.addSubItemIdx].(*FromStep)
+							m.refreshBuilderRows()
+
+							newTargetIdx := len(fromStep.Sources) - 1
+							for i, r := range m.builderRows {
+								if r.StepIndex == m.addSubItemIdx && r.TargetIndex == newTargetIdx && r.Type == rowStepField {
+									m.builderCursor = i
+									m.editMode = true
+									m.textInput.Reset()
+									m.textInput.Prompt = "> "
+									m.textInput.SetValue(r.Value)
+									m.textInput.Focus()
+									cmds = append(cmds, textinput.Blink)
+									break
+								}
+							}
+						} else {
+							step := m.builderData.Steps[m.addSubItemIdx]
+							step.AddArrayItem(m.addSubItemField)
+							var newTargetIdx int
+							if tellStep, ok := step.(*TellStep); ok {
+								newTargetIdx = len(tellStep.Targets) - 1
+								tellStep.Targets[newTargetIdx][val] = ""
+							} else if reportStep, ok := step.(*ReportStep); ok {
+								newTargetIdx = len(reportStep.Targets) - 1
+								reportStep.Targets[newTargetIdx][val] = ""
+							}
+							m.refreshBuilderRows()
+
+							for i, r := range m.builderRows {
+								if r.StepIndex == m.addSubItemIdx && r.TargetIndex == newTargetIdx && r.Type == rowStepField {
+									m.builderCursor = i
+									m.editMode = true
+									m.textInput.Reset()
+									m.textInput.Prompt = "> "
+									m.textInput.SetValue(r.Value)
+									m.textInput.Focus()
+									cmds = append(cmds, textinput.Blink)
+									break
+								}
+							}
+						}
+						m.addSubItemField = ""
+						m.addSubItemIdx = 0
+						m.syncBuilderViewport()
+						return m, tea.Batch(cmds...)
+					} else if keyMsg.Type == tea.KeyEsc {
+						m.editMode = false
+						m.addSubItemField = ""
+						m.addSubItemIdx = 0
+						m.textInput.Blur()
+					}
+					m.syncBuilderViewport()
+					return m, tea.Batch(cmds...)
 				}
-				m.syncBuilderViewport()
-				return m, tea.Batch(cmds...)
-				}
-				}
+			}
 			if row.Type == rowStepHeader && row.Field != "" {
 				if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, key.NewBinding(key.WithKeys("tab"))) {
 					if row.Field == "When" {
@@ -474,22 +613,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.syncBuilderViewport()
 				return m, tea.Batch(cmds...)
 			}
-			
-				if row.Field == "DoTask" || row.Field == "DeliverPayload" || row.Field == "ReportPayload" {
-					var taCmd tea.Cmd
-					m.textArea, taCmd = m.textArea.Update(msg)
-					cmds = append(cmds, taCmd)
-					
-					if keyMsg, ok := msg.(tea.KeyMsg); ok {
-						if keyMsg.Type == tea.KeyEsc {
-							step := m.builderData.Steps[row.StepIndex]
-							_ = step.UpdateField(row.Field, row.TargetIndex, m.textArea.Value())
-							m.refreshBuilderRows()
-							m.editMode = false
-							m.textArea.Blur()
-						}
+
+			if row.Field == "DoTask" || row.Field == "DeliverPayload" || row.Field == "ReportPayload" {
+				var taCmd tea.Cmd
+				m.textArea, taCmd = m.textArea.Update(msg)
+				cmds = append(cmds, taCmd)
+
+				if keyMsg, ok := msg.(tea.KeyMsg); ok {
+					if keyMsg.Type == tea.KeyEsc {
+						step := m.builderData.Steps[row.StepIndex]
+						_ = step.UpdateField(row.Field, row.TargetIndex, m.textArea.Value())
+						m.refreshBuilderRows()
+						m.editMode = false
+						m.textArea.Blur()
 					}
-				} else {
+				}
+			} else {
 				contextType := func() string {
 					if (row.Field == "TellURL" || row.Field == "ReportURL") && row.StepIndex >= 0 && row.StepIndex < len(m.builderData.Steps) && row.TargetIndex >= 0 {
 						if tellStep, ok := m.builderData.Steps[row.StepIndex].(*TellStep); ok {
@@ -514,15 +653,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return ""
 				}()
 
-					if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, key.NewBinding(key.WithKeys("tab"))) {
-						sugs, _ := getSuggestions(false, row.Field, contextType, m.textInput.Value())
-						if len(sugs) > 0 {
-							m.sugHighlight++
-							if m.sugHighlight >= len(sugs) {
-								m.sugHighlight = 0
-							}
+				if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, key.NewBinding(key.WithKeys("tab"))) {
+					sugs, _ := getSuggestions(false, row.Field, contextType, m.textInput.Value())
+					if len(sugs) > 0 {
+						m.sugHighlight++
+						if m.sugHighlight >= len(sugs) {
+							m.sugHighlight = 0
 						}
-						m.syncBuilderViewport()
+					}
+					m.syncBuilderViewport()
 					return m, tea.Batch(cmds...)
 				}
 
@@ -533,79 +672,81 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.textInput.Value() != prevVal {
 					m.sugHighlight = -1
 				}
-				
-					if keyMsg, ok := msg.(tea.KeyMsg); ok {
-						if key.Matches(keyMsg, key.NewBinding(key.WithKeys("enter"))) {
-							val := m.textInput.Value()
-							
-								sugs, isStrict := getSuggestions(false, row.Field, contextType, val)
-								if len(sugs) > 0 && m.sugHighlight >= 0 && m.sugHighlight < len(sugs) {
-									val = sugs[m.sugHighlight]
-									m.sugHighlight = -1
-									m.textInput.SetValue(val)
-									m.textInput.SetCursor(len(val))
-								} else if len(sugs) > 0 && isStrict {
-									isExact := false
-									for _, s := range sugs {
-										if s == val {
-											isExact = true
-											break
-										}
-									}
-									if !isExact {
-										val = sugs[0]
-									}
-								}
-								if len(sugs) == 1 && val != sugs[0] {
-									val = sugs[0]
-									m.sugHighlight = -1
-									if row.StepIndex >= 0 {
-										step := m.builderData.Steps[row.StepIndex]
-										_ = step.UpdateField(row.Field, row.TargetIndex, val)
-									}
-									m.textInput.SetValue(val)
-									m.textInput.SetCursor(len(val))
-									m.refreshBuilderRows()
-									m.syncBuilderViewport()
-									return m, tea.Batch(cmds...)
-								}
 
-							if row.StepIndex == -1 {
-								if row.Field == "Name" { m.builderData.Name = val }
-							} else {
+				if keyMsg, ok := msg.(tea.KeyMsg); ok {
+					if key.Matches(keyMsg, key.NewBinding(key.WithKeys("enter"))) {
+						val := m.textInput.Value()
+
+						sugs, isStrict := getSuggestions(false, row.Field, contextType, val)
+						if len(sugs) > 0 && m.sugHighlight >= 0 && m.sugHighlight < len(sugs) {
+							val = sugs[m.sugHighlight]
+							m.sugHighlight = -1
+							m.textInput.SetValue(val)
+							m.textInput.SetCursor(len(val))
+						} else if len(sugs) > 0 && isStrict {
+							isExact := false
+							for _, s := range sugs {
+								if s == val {
+									isExact = true
+									break
+								}
+							}
+							if !isExact {
+								val = sugs[0]
+							}
+						}
+						if len(sugs) == 1 && val != sugs[0] {
+							val = sugs[0]
+							m.sugHighlight = -1
+							if row.StepIndex >= 0 {
 								step := m.builderData.Steps[row.StepIndex]
 								_ = step.UpdateField(row.Field, row.TargetIndex, val)
 							}
+							m.textInput.SetValue(val)
+							m.textInput.SetCursor(len(val))
 							m.refreshBuilderRows()
-							
-							// Auto-jump to the next editable field within the same step
-							m.editMode = false
-							m.textInput.Blur()
-							if row.StepIndex != -1 {
-								for i := m.builderCursor + 1; i < len(m.builderRows); i++ {
-									nextRow := m.builderRows[i]
-									if nextRow.StepIndex == row.StepIndex && (nextRow.Type == rowStepField || nextRow.Type == rowAddSubItem || nextRow.Type == rowRemoveSubItem) && nextRow.Field != "BrowseRender" {
-										m.builderCursor = i
-										
-										if nextRow.Type == rowAddSubItem || nextRow.Type == rowRemoveSubItem {
-											// just highlight the button, don't enter edit mode
-											break
-										}
-										
-										m.editMode = true
-										m.textInput.Reset()
-										m.textInput.Prompt = "> "
-										m.textInput.SetValue(nextRow.Value)
-										m.textInput.Focus()
-										cmds = append(cmds, textinput.Blink)
+							m.syncBuilderViewport()
+							return m, tea.Batch(cmds...)
+						}
+
+						if row.StepIndex == -1 {
+							if row.Field == "Name" {
+								m.builderData.Name = val
+							}
+						} else {
+							step := m.builderData.Steps[row.StepIndex]
+							_ = step.UpdateField(row.Field, row.TargetIndex, val)
+						}
+						m.refreshBuilderRows()
+
+						// Auto-jump to the next editable field within the same step
+						m.editMode = false
+						m.textInput.Blur()
+						if row.StepIndex != -1 {
+							for i := m.builderCursor + 1; i < len(m.builderRows); i++ {
+								nextRow := m.builderRows[i]
+								if nextRow.StepIndex == row.StepIndex && (nextRow.Type == rowStepField || nextRow.Type == rowAddSubItem || nextRow.Type == rowRemoveSubItem) && nextRow.Field != "BrowseRender" {
+									m.builderCursor = i
+
+									if nextRow.Type == rowAddSubItem || nextRow.Type == rowRemoveSubItem {
+										// just highlight the button, don't enter edit mode
 										break
 									}
+
+									m.editMode = true
+									m.textInput.Reset()
+									m.textInput.Prompt = "> "
+									m.textInput.SetValue(nextRow.Value)
+									m.textInput.Focus()
+									cmds = append(cmds, textinput.Blink)
+									break
 								}
 							}
-						} else if keyMsg.Type == tea.KeyEsc {
-							m.editMode = false
-							m.textInput.Blur()
 						}
+					} else if keyMsg.Type == tea.KeyEsc {
+						m.editMode = false
+						m.textInput.Blur()
+					}
 				}
 			}
 			m.syncBuilderViewport()
@@ -664,11 +805,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							}
 						}
 					}
-					case keyMsg.String() == "x" || keyMsg.String() == "delete":
-						row := m.builderRows[m.builderCursor]
-						if row.Type == rowStepHeader || row.Type == rowDeleteStep || ((row.Type == rowStepField || row.Type == rowRemoveSubItem) && row.TargetIndex != -1) {
-							m.confirmDelete = true
-						}
+				case keyMsg.String() == "x" || keyMsg.String() == "delete":
+					row := m.builderRows[m.builderCursor]
+					if row.Type == rowStepHeader || row.Type == rowDeleteStep || ((row.Type == rowStepField || row.Type == rowRemoveSubItem) && row.TargetIndex != -1) {
+						m.confirmDelete = true
+					}
 				case keyMsg.String() == "a":
 					m.builderCursor = len(m.builderRows) - 1 // move cursor to Add Step
 					m.addStepMode = true
@@ -683,7 +824,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.syncBuilderViewport()
 				case keyMsg.String() == "enter" || keyMsg.String() == "e":
 					row := m.builderRows[m.builderCursor]
-					
+
 					if row.Type == rowAddStep {
 						m.addStepMode = true
 						m.editMode = true
@@ -694,83 +835,83 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					} else if row.Type == rowEnabled {
 						m.builderData.Enabled = !m.builderData.Enabled
 						m.refreshBuilderRows()
-				} else if row.Field == "BrowseRender" {
-					step := m.builderData.Steps[row.StepIndex]
-					_ = step.UpdateField("BrowseRenderToggle", row.TargetIndex, "")
-					m.refreshBuilderRows()
-				} else if row.Field == "DeliverMarkdown" {
-					step := m.builderData.Steps[row.StepIndex]
-					_ = step.UpdateField("DeliverMarkdownToggle", row.TargetIndex, "")
-					m.refreshBuilderRows()
-				} else if row.Field == "ReportMarkdown" {
-					step := m.builderData.Steps[row.StepIndex]
-					_ = step.UpdateField("ReportMarkdownToggle", row.TargetIndex, "")
-					m.refreshBuilderRows()
+					} else if row.Field == "BrowseRender" {
+						step := m.builderData.Steps[row.StepIndex]
+						_ = step.UpdateField("BrowseRenderToggle", row.TargetIndex, "")
+						m.refreshBuilderRows()
+					} else if row.Field == "DeliverMarkdown" {
+						step := m.builderData.Steps[row.StepIndex]
+						_ = step.UpdateField("DeliverMarkdownToggle", row.TargetIndex, "")
+						m.refreshBuilderRows()
+					} else if row.Field == "ReportMarkdown" {
+						step := m.builderData.Steps[row.StepIndex]
+						_ = step.UpdateField("ReportMarkdownToggle", row.TargetIndex, "")
+						m.refreshBuilderRows()
 					} else if row.Type == rowRemoveSubItem || row.Type == rowDeleteStep {
 						m.confirmDelete = true
-				} else if row.Type == rowAddSubItem {
-					if row.Field == "From" {
-						m.addSubItemIdx = row.StepIndex
-						m.addSubItemField = "From"
-						m.editMode = true
-						m.textInput.Reset()
-						m.textInput.Prompt = "Source type (url/search/file): "
-						m.textInput.Focus()
-						cmds = append(cmds, textinput.Blink)
-					} else if row.Field == "Tell" || row.Field == "Report" {
-						m.addSubItemIdx = row.StepIndex
-						m.addSubItemField = row.Field
-						m.editMode = true
-						m.textInput.Reset()
-						m.textInput.Prompt = "Target type (ntfy/discord/http_request/minion/file): "
-						m.textInput.Focus()
-						cmds = append(cmds, textinput.Blink)
-					} else {
-						step := m.builderData.Steps[row.StepIndex]
-						step.AddArrayItem(row.Field)
-						m.refreshBuilderRows()
+					} else if row.Type == rowAddSubItem {
+						if row.Field == "From" {
+							m.addSubItemIdx = row.StepIndex
+							m.addSubItemField = "From"
+							m.editMode = true
+							m.textInput.Reset()
+							m.textInput.Prompt = "Source type (url/search/file): "
+							m.textInput.Focus()
+							cmds = append(cmds, textinput.Blink)
+						} else if row.Field == "Tell" || row.Field == "Report" {
+							m.addSubItemIdx = row.StepIndex
+							m.addSubItemField = row.Field
+							m.editMode = true
+							m.textInput.Reset()
+							m.textInput.Prompt = "Target type (ntfy/discord/http_request/minion/file): "
+							m.textInput.Focus()
+							cmds = append(cmds, textinput.Blink)
+						} else {
+							step := m.builderData.Steps[row.StepIndex]
+							step.AddArrayItem(row.Field)
+							m.refreshBuilderRows()
 
-						m.editMode = false
-						m.textInput.Blur()
+							m.editMode = false
+							m.textInput.Blur()
 
-						if m.builderCursor > 0 {
+							if m.builderCursor > 0 {
 
-							targetIndexToFind := -1
-							var targetField string
+								targetIndexToFind := -1
+								var targetField string
 
-							if row.Field == "BrowseAddTarget" {
-								targetField = "BrowseURL"
-							} else if row.Field == "SearchAddQuery" {
-								targetField = "SearchQuery"
-							} else if row.Field == "FilterAddKeep" {
-								targetField = "FilterKeep"
-							} else if row.Field == "FilterAddDrop" {
-								targetField = "FilterDrop"
-							}
+								if row.Field == "BrowseAddTarget" {
+									targetField = "BrowseURL"
+								} else if row.Field == "SearchAddQuery" {
+									targetField = "SearchQuery"
+								} else if row.Field == "FilterAddKeep" {
+									targetField = "FilterKeep"
+								} else if row.Field == "FilterAddDrop" {
+									targetField = "FilterDrop"
+								}
 
-							if targetField != "" {
-								for i := len(m.builderRows) - 1; i >= 0; i-- {
-									r := m.builderRows[i]
-									if r.StepIndex == row.StepIndex && r.Field == targetField {
-										if r.TargetIndex > targetIndexToFind {
-											targetIndexToFind = r.TargetIndex
-											m.builderCursor = i
+								if targetField != "" {
+									for i := len(m.builderRows) - 1; i >= 0; i-- {
+										r := m.builderRows[i]
+										if r.StepIndex == row.StepIndex && r.Field == targetField {
+											if r.TargetIndex > targetIndexToFind {
+												targetIndexToFind = r.TargetIndex
+												m.builderCursor = i
+											}
 										}
 									}
 								}
-							}
 
-							targetRow := m.builderRows[m.builderCursor]
-							if targetRow.Type == rowStepField {
-								m.editMode = true
-								m.textInput.Reset()
-								m.textInput.Prompt = "> "
-								m.textInput.SetValue(targetRow.Value)
-								m.textInput.Focus()
-								cmds = append(cmds, textinput.Blink)
+								targetRow := m.builderRows[m.builderCursor]
+								if targetRow.Type == rowStepField {
+									m.editMode = true
+									m.textInput.Reset()
+									m.textInput.Prompt = "> "
+									m.textInput.SetValue(targetRow.Value)
+									m.textInput.Focus()
+									cmds = append(cmds, textinput.Blink)
+								}
 							}
 						}
-					}
 					} else if row.Type == rowStepHeader {
 						if row.Field != "" {
 							if row.Field == "DoTask" {
@@ -823,7 +964,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							m.textInput.Reset()
 							m.textInput.Prompt = "> "
 							if row.StepIndex == -1 {
-								if row.Field == "Name" { m.textInput.SetValue(m.builderData.Name) }
+								if row.Field == "Name" {
+									m.textInput.SetValue(m.builderData.Name)
+								}
 							} else {
 								m.textInput.SetValue(row.Value)
 							}
@@ -844,26 +987,30 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.help.Width = msg.Width - 4
-		if m.help.Width < 10 { m.help.Width = 10 }
-		
+		if m.help.Width < 10 {
+			m.help.Width = 10
+		}
+
 		headerH := lipgloss.Height(m.renderHeader(m.width - 2))
 		footerH := lipgloss.Height(m.renderFooter(m.width - 2))
 		m.mainH = m.height - headerH - footerH
-		if m.mainH < 5 { m.mainH = 5 }
+		if m.mainH < 5 {
+			m.mainH = 5
+		}
 
 		vpWidth := m.width - 6
 		if vpWidth < 10 {
 			vpWidth = 10
 		}
-		
+
 		vpHeight := m.mainH - 3
 		if vpHeight < 5 {
 			vpHeight = 5
 		}
-		
+
 		m.textArea.SetWidth(vpWidth)
 		m.textArea.SetHeight(vpHeight)
-		
+
 		if m.logViewport.Width == 0 {
 			m.logViewport = viewport.New(vpWidth, vpHeight)
 		} else {
@@ -875,19 +1022,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncBuilderViewport()
 		}
 
-		case tea.KeyMsg:
-			switch {
-					case key.Matches(msg, m.keys.Quit):
-				return m, tea.Quit
+	case tea.KeyMsg:
+		switch {
+		case key.Matches(msg, m.keys.Quit):
+			return m, tea.Quit
 
-					case key.Matches(msg, m.keys.Back):
-				if m.state == stateLogs {
-					m.tailing = false
-					m.state = stateDashboard
-					m.loadState()
-					m.syncBuilderViewport()
-				}
+		case key.Matches(msg, m.keys.Back):
+			if m.state == stateLogs {
+				m.tailing = false
+				m.state = stateDashboard
+				m.loadState()
+				m.syncBuilderViewport()
 			}
+		}
 
 		if m.state == stateDashboard {
 			if m.confirmDelete {
@@ -897,10 +1044,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						path := filepath.Join(config.MinionsDir, target)
 						_ = os.Remove(path)
 						m.loadState()
-						
+
 						if m.cursor >= len(m.minions) {
 							m.cursor = len(m.minions) - 1
-							if m.cursor < 0 { m.cursor = 0 }
+							if m.cursor < 0 {
+								m.cursor = 0
+							}
 						}
 						m.updateListOffset()
 					}
@@ -927,323 +1076,263 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.builderViewport.SetYOffset(0)
 					m.syncBuilderViewport()
 				}
-					case key.Matches(msg, m.keys.Toggle):
-							if len(m.minions) > 0 {
-								selected := m.minions[m.cursor]
-								if selected.Enabled != nil && !*selected.Enabled {
-									return m, nil
-								}
-								if m.db != nil {
-									// A TUI that stayed open across a crash
-									// must not resurrect stale schedules:
-									// enforce the truth rule before flipping
-									// this flag and legitimizing a boot.
-									m.reconcileBeforeTransition()
-									// Hold the scheduler lock while the flag
-									// is written and the daemon is spawned: a
-									// concurrent reconcile stands down, it
-									// never blocks on the spawn itself.
-									unlock, lockErr := config.LockScheduler()
-									currentState := m.db.GetMinionStatus(selected.Filename)
-									newState := !currentState
-									_ = m.db.SetMinionStatus(selected.Filename, newState)
-
-									if newState {
-										m.upCount++
-										if !m.daemonRunning {
-											c := exec.Command(os.Args[0], "run", "-d")
-											c.Env = append(os.Environ(), "MINION_TRANSITION=1")
-											_ = c.Run()
-											m.daemonRunning = true
-										}
-									} else {
-										m.upCount--
-										if m.upCount <= 0 && m.daemonRunning {
-											c := exec.Command(os.Args[0], "down")
-											_ = c.Run()
-											m.daemonRunning = false
-										}
-									}
-									if lockErr == nil {
-										unlock()
-									}
-								}
-								return m, nil
-								}
-								case key.Matches(msg, m.keys.Enter):
+			case key.Matches(msg, m.keys.Toggle):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					if selected.Enabled != nil && !*selected.Enabled {
+						return m, nil
+					}
+					if m.db != nil {
+						// One serialized operation shared with the CLI
+						// and the detail view: lock first, reconcile
+						// inside, fresh liveness, explicit outcomes.
+						m.tuiToggle(selected.Filename)
+					}
+					return m, nil
+				}
+			case key.Matches(msg, m.keys.Enter):
 				if len(m.minions) > 0 {
 					m.focusFilename = m.minions[m.cursor].Filename
 					m.state = stateDetail
 					m.builderViewport.SetYOffset(0)
 					m.syncBuilderViewport()
 				}
-					case key.Matches(msg, m.keys.Env):
-						envData, err := os.ReadFile(config.EnvPath)
-						if err == nil {
-							m.textArea.SetValue(string(envData))
-						} else {
-							m.textArea.SetValue("")
+			case key.Matches(msg, m.keys.Env):
+				envData, err := os.ReadFile(config.EnvPath)
+				if err == nil {
+					m.textArea.SetValue(string(envData))
+				} else {
+					m.textArea.SetValue("")
+				}
+				m.textArea.Focus()
+				cmds = append(cmds, textarea.Blink)
+				m.state = stateEnv
+				m.syncBuilderViewport()
+				return m, tea.Batch(cmds...)
+			case key.Matches(msg, m.keys.New):
+				m.builderData = initBuilderData(nil)
+				m.refreshBuilderRows()
+				m.dirty = false
+				m.builderCursor = 0
+				m.editMode = true
+				m.textInput.Reset()
+				m.textInput.Prompt = "> "
+				if len(m.builderRows) > 0 {
+					m.textInput.SetValue(m.builderRows[0].Value)
+				}
+				m.textInput.Focus()
+				cmds = append(cmds, textinput.Blink)
+				m.state = stateForm
+				m.syncBuilderViewport()
+				return m, tea.Batch(cmds...)
+			case key.Matches(msg, m.keys.Delete):
+				if len(m.minions) > 0 {
+					m.confirmDelete = true
+					m.syncBuilderViewport()
+					return m, tea.Batch(cmds...)
+				}
+			case key.Matches(msg, m.keys.Run):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					m.focusFilename = selected.Filename
+
+					if !m.activeJobs[selected.Filename] {
+						if m.db != nil {
+							// Same locked queue-or-boot operation as the
+							// detail view; no cached-liveness shortcuts.
+							m.tuiQueueRun(selected.Filename)
 						}
-						m.textArea.Focus()
-						cmds = append(cmds, textarea.Blink)
-						m.state = stateEnv
-						m.syncBuilderViewport()
-						return m, tea.Batch(cmds...)
-					case key.Matches(msg, m.keys.New):
-					m.builderData = initBuilderData(nil)
+					}
+
+					m.state = stateLogs
+					m.logContent = ""
+					m.logViewport.SetContent("")
+					m.tailing = true
+
+					logChan = make(chan string, 100)
+					ctx := context.Background()
+
+					cmds = append(cmds, tailLogCmd(ctx, selected, logChan), listenForLogs(logChan))
+					return m, tea.Batch(cmds...)
+				}
+			case key.Matches(msg, m.keys.Stop):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					if m.activeJobs[selected.Filename] && m.db != nil {
+						fn := selected.Filename
+						m.stoppingMinions[fn] = true
+						go func() { _ = m.db.QueueAbort(fn) }()
+					}
+					return m, nil
+				}
+			case key.Matches(msg, m.keys.Log):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					m.focusFilename = selected.Filename
+					m.state = stateLogs
+					m.logContent = ""
+					m.logViewport.SetContent("")
+					m.tailing = true
+
+					logChan = make(chan string, 100)
+					ctx := context.Background()
+
+					cmds = append(cmds, tailLogCmd(ctx, selected, logChan), listenForLogs(logChan))
+					return m, tea.Batch(cmds...)
+				}
+			case key.Matches(msg, m.keys.Edit):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					m.focusFilename = selected.Filename
+					rawMinion := loadRawMinionForEditing(selected.Filename)
+					if rawMinion == nil {
+						rawMinion = selected // Fallback
+					}
+
+					m.builderData = initBuilderData(rawMinion)
 					m.refreshBuilderRows()
 					m.dirty = false
 					m.builderCursor = 0
-					m.editMode = true
-					m.textInput.Reset()
-					m.textInput.Prompt = "> "
-					if len(m.builderRows) > 0 { m.textInput.SetValue(m.builderRows[0].Value) }
-					m.textInput.Focus()
-					cmds = append(cmds, textinput.Blink)
+					m.editMode = false
 					m.state = stateForm
 					m.syncBuilderViewport()
-					return m, tea.Batch(cmds...)
-				case key.Matches(msg, m.keys.Delete):
-					if len(m.minions) > 0 {
-						m.confirmDelete = true
-						m.syncBuilderViewport()
-						return m, tea.Batch(cmds...)
-					}
-				case key.Matches(msg, m.keys.Run):
-					if len(m.minions) > 0 {
-						selected := m.minions[m.cursor]
-						m.focusFilename = selected.Filename
-
-						if !m.activeJobs[selected.Filename] {
-							if m.db != nil {
-								_ = m.db.QueueRun(selected.Filename)
-
-								if !m.daemonRunning {
-									c := exec.Command(os.Args[0], "run", "-d")
-									_ = c.Run()
-									m.daemonRunning = true
-								}
-							}
-						}
-						
-						m.state = stateLogs
-						m.logContent = ""
-						m.logViewport.SetContent("")
-						m.tailing = true
-						
-						logChan = make(chan string, 100)
-						ctx := context.Background()
-						
-						cmds = append(cmds, tailLogCmd(ctx, selected, logChan), listenForLogs(logChan))
-						return m, tea.Batch(cmds...)
-					}
-					case key.Matches(msg, m.keys.Stop):
-						if len(m.minions) > 0 {
-							selected := m.minions[m.cursor]
-							if m.activeJobs[selected.Filename] && m.db != nil {
-								fn := selected.Filename
-								m.stoppingMinions[fn] = true
-								go func() { _ = m.db.QueueAbort(fn) }()
-							}
-							return m, nil
-						}
-				case key.Matches(msg, m.keys.Log):
-					if len(m.minions) > 0 {
-						selected := m.minions[m.cursor]
-						m.focusFilename = selected.Filename
-						m.state = stateLogs
-						m.logContent = ""
-						m.logViewport.SetContent("")
-						m.tailing = true
-						
-						logChan = make(chan string, 100)
-						ctx := context.Background()
-						
-						cmds = append(cmds, tailLogCmd(ctx, selected, logChan), listenForLogs(logChan))
-						return m, tea.Batch(cmds...)
-					}
-				case key.Matches(msg, m.keys.Edit):
-					if len(m.minions) > 0 {
-						selected := m.minions[m.cursor]
-						m.focusFilename = selected.Filename
-						rawMinion := loadRawMinionForEditing(selected.Filename)
-							if rawMinion == nil {
-								rawMinion = selected // Fallback
-							}
-							
-							m.builderData = initBuilderData(rawMinion)
-							m.refreshBuilderRows()
-							m.dirty = false
-							m.builderCursor = 0
-							m.editMode = false
-							m.state = stateForm
-							m.syncBuilderViewport()
-							return m, nil
-						}
-					}
-			} else if m.state == stateEnv {
+					return m, nil
+				}
+			}
+		} else if m.state == stateEnv {
 			var taCmd tea.Cmd
 			m.textArea, taCmd = m.textArea.Update(msg)
 			cmds = append(cmds, taCmd)
-			
+
 			if key.Matches(msg, m.keys.Back) {
 				// Save env
 				_ = os.WriteFile(config.EnvPath, []byte(m.textArea.Value()), 0644)
 				_ = godotenv.Overload(config.EnvPath) // Hot reload without restart
-				
+
 				m.textArea.Blur()
 				m.state = stateDashboard
-					m.loadState()
-					m.syncBuilderViewport()
+				m.loadState()
+				m.syncBuilderViewport()
+			}
+		} else if m.state == stateLogs {
+			m.logViewport, cmd = m.logViewport.Update(msg)
+			cmds = append(cmds, cmd)
+
+			// Allow pressing 's' to stop a minion even while viewing logs!
+			if key.Matches(msg, m.keys.Stop) {
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					if m.activeJobs[selected.Filename] && m.db != nil {
+						fn := selected.Filename
+						m.stoppingMinions[fn] = true
+						go func() { _ = m.db.QueueAbort(fn) }()
+						// Inject a bright orange line into the logs so user knows it worked
+						m.logContent += lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("[System] Stopping...") + "\n"
+						m.logViewport.SetContent(m.logContent)
+						m.logViewport.GotoBottom()
+					}
 				}
-					} else if m.state == stateLogs {
-						m.logViewport, cmd = m.logViewport.Update(msg)
-						cmds = append(cmds, cmd)
-	
-						// Allow pressing 's' to stop a minion even while viewing logs!
-						if key.Matches(msg, m.keys.Stop) {
-							if len(m.minions) > 0 {
-								selected := m.minions[m.cursor]
-								if m.activeJobs[selected.Filename] && m.db != nil {
-									fn := selected.Filename
-									m.stoppingMinions[fn] = true
-									go func() { _ = m.db.QueueAbort(fn) }()
-									// Inject a bright orange line into the logs so user knows it worked
-									m.logContent += lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("[System] Stopping...") + "\n"
-									m.logViewport.SetContent(m.logContent)
-									m.logViewport.GotoBottom()
-								}
+			}
+		} else if m.state == stateDetail {
+			switch {
+			case key.Matches(msg, m.keys.Back):
+				m.state = stateDashboard
+				m.loadState()
+				m.syncBuilderViewport()
+			case key.Matches(msg, m.keys.Up):
+				m.builderViewport.LineUp(1)
+			case key.Matches(msg, m.keys.Down):
+				m.builderViewport.LineDown(1)
+			case key.Matches(msg, m.keys.Toggle):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					if selected.Enabled != nil && !*selected.Enabled {
+						return m, nil
+					}
+					if m.db != nil {
+						// Same serialized operation as the dashboard
+						// and the CLI — no reconcile-before-lock and
+						// no swallowed spawn failures here.
+						m.tuiToggle(selected.Filename)
+					}
+					return m, nil
+				}
+			case key.Matches(msg, m.keys.Run):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					m.focusFilename = selected.Filename
+					if !m.activeJobs[selected.Filename] {
+						if m.db != nil {
+							// One locked queue-or-boot operation, shared
+							// with the dashboard and the CLI: fresh
+							// liveness while locked, explicit outcomes,
+							// visible failure instead of a stranded queue.
+							m.tuiQueueRun(selected.Filename)
 						}
 					}
-					} else if m.state == stateDetail {
-						switch {
-						case key.Matches(msg, m.keys.Back):
-							m.state = stateDashboard
-							m.loadState()
-							m.syncBuilderViewport()
-						case key.Matches(msg, m.keys.Up):
-							m.builderViewport.LineUp(1)
-						case key.Matches(msg, m.keys.Down):
-							m.builderViewport.LineDown(1)
-						case key.Matches(msg, m.keys.Toggle):
-							if len(m.minions) > 0 {
-								selected := m.minions[m.cursor]
-								if selected.Enabled != nil && !*selected.Enabled {
-									return m, nil
-								}
-								if m.db != nil {
-									// Detail-view guard, shared for the same
-									// reason: reconcile stale flags before
-									// legitimizing a fresh boot.
-									m.reconcileBeforeTransition()
-									unlock, lockErr := config.LockScheduler()
-									currentState := m.db.GetMinionStatus(selected.Filename)
-									newState := !currentState
-									_ = m.db.SetMinionStatus(selected.Filename, newState)
-									if newState {
-										m.upCount++
-										if !m.daemonRunning {
-											c := exec.Command(os.Args[0], "run", "-d")
-											c.Env = append(os.Environ(), "MINION_TRANSITION=1")
-											_ = c.Run()
-											m.daemonRunning = true
-										}
-									} else {
-										m.upCount--
-										if m.upCount <= 0 && m.daemonRunning {
-											c := exec.Command(os.Args[0], "down")
-											_ = c.Run()
-											m.daemonRunning = false
-										}
-									}
-									if lockErr == nil {
-										unlock()
-									}
-								}
-								return m, nil
-							}
-						case key.Matches(msg, m.keys.Run):
-							if len(m.minions) > 0 {
-								selected := m.minions[m.cursor]
-								m.focusFilename = selected.Filename
-								if !m.activeJobs[selected.Filename] {
-									if m.db != nil {
-										// One-shot queue: same truth rule — a
-										// TUI open across a crash must not
-										// resurrect stale schedules on boot.
-										m.reconcileBeforeTransition()
-										_ = m.db.QueueRun(selected.Filename)
-										if !m.daemonRunning {
-											c := exec.Command(os.Args[0], "run", "-d")
-											c.Env = append(os.Environ(), "MINION_TRANSITION=1")
-											_ = c.Run()
-											m.daemonRunning = true
-										}
-									}
-								}
-								m.state = stateLogs
-								m.logContent = ""
-								m.logViewport.SetContent("")
-								m.tailing = true
-								logChan = make(chan string, 100)
-								ctx := context.Background()
-								cmds = append(cmds, tailLogCmd(ctx, selected, logChan), listenForLogs(logChan))
-								return m, tea.Batch(cmds...)
-							}
-						case key.Matches(msg, m.keys.Stop):
-							if len(m.minions) > 0 {
-								selected := m.minions[m.cursor]
-								if m.activeJobs[selected.Filename] && m.db != nil {
-									fn := selected.Filename
-									m.stoppingMinions[fn] = true
-									go func() { _ = m.db.QueueAbort(fn) }()
-								}
-								return m, nil
-							}
-						case key.Matches(msg, m.keys.Log):
-							if len(m.minions) > 0 {
-								selected := m.minions[m.cursor]
-								m.focusFilename = selected.Filename
-								m.state = stateLogs
-								m.logContent = ""
-								m.logViewport.SetContent("")
-								m.tailing = true
-								logChan = make(chan string, 100)
-								ctx := context.Background()
-								cmds = append(cmds, tailLogCmd(ctx, selected, logChan), listenForLogs(logChan))
-								return m, tea.Batch(cmds...)
-							}
-						case key.Matches(msg, m.keys.Edit):
-							if len(m.minions) > 0 {
-								selected := m.minions[m.cursor]
-								m.focusFilename = selected.Filename
-								rawMinion := loadRawMinionForEditing(selected.Filename)
-								if rawMinion == nil {
-									rawMinion = selected
-								}
-							m.builderData = initBuilderData(rawMinion)
-							m.refreshBuilderRows()
-							m.dirty = false
-							m.builderCursor = 0
-								m.editMode = false
-								m.state = stateForm
-								m.syncBuilderViewport()
-								return m, nil
-							}
-						}
+					m.state = stateLogs
+					m.logContent = ""
+					m.logViewport.SetContent("")
+					m.tailing = true
+					logChan = make(chan string, 100)
+					ctx := context.Background()
+					cmds = append(cmds, tailLogCmd(ctx, selected, logChan), listenForLogs(logChan))
+					return m, tea.Batch(cmds...)
+				}
+			case key.Matches(msg, m.keys.Stop):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					if m.activeJobs[selected.Filename] && m.db != nil {
+						fn := selected.Filename
+						m.stoppingMinions[fn] = true
+						go func() { _ = m.db.QueueAbort(fn) }()
 					}
-	
-		case logMsg:
-			// logContent replaces testLog
-			m.logContent += string(msg) + "\n"
-			m.logViewport.SetContent(m.logContent)
-			m.logViewport.GotoBottom()
-			cmds = append(cmds, listenForLogs(logChan))
+					return m, nil
+				}
+			case key.Matches(msg, m.keys.Log):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					m.focusFilename = selected.Filename
+					m.state = stateLogs
+					m.logContent = ""
+					m.logViewport.SetContent("")
+					m.tailing = true
+					logChan = make(chan string, 100)
+					ctx := context.Background()
+					cmds = append(cmds, tailLogCmd(ctx, selected, logChan), listenForLogs(logChan))
+					return m, tea.Batch(cmds...)
+				}
+			case key.Matches(msg, m.keys.Edit):
+				if len(m.minions) > 0 {
+					selected := m.minions[m.cursor]
+					m.focusFilename = selected.Filename
+					rawMinion := loadRawMinionForEditing(selected.Filename)
+					if rawMinion == nil {
+						rawMinion = selected
+					}
+					m.builderData = initBuilderData(rawMinion)
+					m.refreshBuilderRows()
+					m.dirty = false
+					m.builderCursor = 0
+					m.editMode = false
+					m.state = stateForm
+					m.syncBuilderViewport()
+					return m, nil
+				}
+			}
+		}
+
+	case logMsg:
+		// logContent replaces testLog
+		m.logContent += string(msg) + "\n"
+		m.logViewport.SetContent(m.logContent)
+		m.logViewport.GotoBottom()
+		cmds = append(cmds, listenForLogs(logChan))
 
 	case reloadMsg:
 		m.loadState()
-		
-		case tickActiveJobsMsg:
+
+	case tickActiveJobsMsg:
 		if m.db != nil {
 			m.activeJobs, _ = m.db.GetActiveJobs()
 			m.upCount = 0
@@ -1314,7 +1403,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.isBlinking = false
 		}
 		m.daemonRunning = config.DaemonRunning()
-		
+
 		return m, tickActiveJobs()
 	}
 
@@ -1330,38 +1419,38 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-	func tailLogCmd(ctx context.Context, m *config.MinionConfig, ch chan string) tea.Cmd {
+func tailLogCmd(ctx context.Context, m *config.MinionConfig, ch chan string) tea.Cmd {
 	return func() tea.Msg {
 		go func() {
 			defer close(ch)
-			
+
 			displayFile := strings.TrimSuffix(m.Filename, ".yaml")
 			displayFile = strings.TrimSuffix(displayFile, ".yml")
 			targetLog := filepath.Join(config.LogsDir, displayFile+".log")
-			
+
 			if _, err := os.Stat(targetLog); os.IsNotExist(err) {
 				ch <- fmt.Sprintf("Log file not found at %s", targetLog)
 				ch <- "This minion has not run yet."
 				return
 			}
-			
+
 			cmd := exec.CommandContext(ctx, "tail", "-n", "100", "-F", targetLog)
 			stdout, err := cmd.StdoutPipe()
 			if err != nil {
 				ch <- fmt.Sprintf("Error creating stdout pipe: %v", err)
 				return
 			}
-			
+
 			if err := cmd.Start(); err != nil {
 				ch <- fmt.Sprintf("Error starting tail: %v", err)
 				return
 			}
-			
+
 			scanner := bufio.NewScanner(stdout)
 			for scanner.Scan() {
 				ch <- scanner.Text()
 			}
-			
+
 			_ = cmd.Wait()
 		}()
 		return nil

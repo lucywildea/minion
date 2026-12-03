@@ -19,7 +19,7 @@ var logCmd = &cobra.Command{
 	Long: `Follows the live output logs. 
 If you provide a minion filename (e.g. "minion log event_finder"), it follows the detailed step-by-step log for that specific minion.
 If you provide no arguments, it follows the master daemon log.`,
-	Args:  cobra.MaximumNArgs(1),
+	Args: cobra.MaximumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		config.LoadEnv()
 

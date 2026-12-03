@@ -29,7 +29,7 @@ Usage:
   minion down                 (Kills master daemon completely)
   minion down event_finder    (Unschedules event_finder)
   minion down all             (Unschedules all minions)`,
-	Args:  cobra.MaximumNArgs(1),
+	Args: cobra.MaximumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		config.LoadEnv()
 
@@ -39,7 +39,7 @@ Usage:
 		}
 
 		target := args[0]
-		
+
 		if target != "all" && !strings.HasSuffix(target, ".yaml") && !strings.HasSuffix(target, ".yml") {
 			target += ".yaml"
 		}
@@ -65,15 +65,15 @@ Usage:
 					continue
 				}
 				stoppedCount++
-				
-					displayName := strings.TrimSuffix(m.Filename, ".yaml")
-					displayName = strings.TrimSuffix(displayName, ".yml")
-					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(fmt.Sprintf("%s is Down", displayName)))
-				}
-			}
 
-			if stoppedCount == 0 {
-				if target != "all" {
+				displayName := strings.TrimSuffix(m.Filename, ".yaml")
+				displayName = strings.TrimSuffix(displayName, ".yml")
+				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(fmt.Sprintf("%s is Down", displayName)))
+			}
+		}
+
+		if stoppedCount == 0 {
+			if target != "all" {
 				displayName := strings.TrimSuffix(target, ".yaml")
 				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Minion %s not found.", displayName)))
 			}
@@ -99,12 +99,24 @@ func killDaemon() {
 	}
 
 	pidStr := strings.TrimSpace(string(pidBytes))
-	// PID files may carry "pid" or "pid bootTime"; strip any extra fields.
-	if sp := strings.Fields(pidStr); len(sp) > 0 {
-		pidStr = sp[0]
+	// PID files carry "pid" or "pid bootTime"; the boot time is the
+	// ownership proof that keeps a recycled PID from being signaled.
+	fields := strings.Fields(pidStr)
+	if len(fields) == 0 {
+		return
 	}
+	pidStr = fields[0]
 	pid, err := strconv.Atoi(pidStr)
 	if err != nil {
+		_ = os.Remove(config.PIDPath)
+		return
+	}
+
+	// Ownership check BEFORE any signal: a reused PID must never be
+	// stopped by a stale record. Legacy pid-only records (and platforms
+	// without a probe) fall back to plain liveness, exactly as upstream.
+	if runtime.GOOS != "windows" && len(fields) > 1 && !config.VerifyRecordOwnership(pid, fields[1]) {
+		// Record no longer matches a live child process: refuse quietly.
 		_ = os.Remove(config.PIDPath)
 		return
 	}
@@ -114,11 +126,16 @@ func killDaemon() {
 		_ = os.Remove(config.PIDPath)
 		return
 	}
-	
-	// Check if it's already dead
-	if err := process.Signal(syscall.Signal(0)); err != nil {
-		_ = os.Remove(config.PIDPath)
-		return
+
+	// Check if it's already dead. Windows cannot use the signal probe at
+	// all (Signal(0) is unsupported there and errors for any pid) — it
+	// must fall through to the taskkill path instead of classifying the
+	// process as dead and discarding the PID file.
+	if runtime.GOOS != "windows" {
+		if err := process.Signal(syscall.Signal(0)); err != nil {
+			_ = os.Remove(config.PIDPath)
+			return
+		}
 	}
 
 	if runtime.GOOS == "windows" {
@@ -129,8 +146,8 @@ func killDaemon() {
 
 	if err != nil && !strings.Contains(err.Error(), "process already finished") {
 		return
-	} 
-	
+	}
+
 	// Wait for process to actually exit
 	for {
 		if err := process.Signal(syscall.Signal(0)); err != nil {

@@ -72,20 +72,24 @@ func reconcileStaleSchedules(dbStore *store.Store, probe func() config.DaemonPro
 //   - lock held by a legitimate writer (up / TUI toggle mid transition):
 //     stand down silently — that writer is about to legitimize fresh flags;
 //   - lock file unopenable: coordination is impossible; warn loudly on
-//     stderr, then proceed on probe evidence alone.
+//     stderr and DECLINE the repair — an unfenced flip can erase a
+//     concurrent activation, and losing data is worse than delaying it;
+//   - fresh install (no state DB yet): nothing to repair, skip quietly
+//     without creating artifacts.
 func runReconcile() {
-	if daemonSpawnedByDetach() || spawnedByTransition() {
-		return
+	if _, err := os.Stat(config.DBPath); os.IsNotExist(err) {
+		return // nothing scheduled yet: no DB, nothing to reconcile
 	}
 
 	unlock, acquired, err := config.TryLockScheduler()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; proceeding without coordination.")
-	} else if !acquired {
-		return // another process is mid write+boot: do not interfere
-	} else {
-		defer unlock()
+		fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; skipping repair this run (coordination is impossible).")
+		return
 	}
+	if !acquired {
+		return // another process is mid write+boot: do not interfere
+	}
+	defer unlock()
 
 	dbStore, err := store.InitStore(config.DBPath)
 	if err != nil {

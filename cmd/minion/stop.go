@@ -21,7 +21,7 @@ It will safely terminate the minion's browser and stop its execution pipeline.
 
 Usage:
   minion stop event_finder`,
-	Args:  cobra.ExactArgs(1),
+	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		config.LoadEnv()
 

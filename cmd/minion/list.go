@@ -73,9 +73,9 @@ func runList() {
 
 	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
 	executingStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214")) // Orange for scraping/queued
-	scheduledStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("42")) // Green for UP
-	stoppedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240")) // Grey for DOWN
-	idleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240")) // Grey for Draft
+	scheduledStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("42"))             // Green for UP
+	stoppedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240"))              // Grey for DOWN
+	idleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240"))                 // Grey for Draft
 	nameStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
 
 	nameWidth := 6
@@ -88,12 +88,12 @@ func runList() {
 		if len(m.Name) > nameWidth {
 			nameWidth = len(m.Name)
 		}
-		
+
 		sched := engine.ExtractSchedule(m)
 		if len(sched) > schedWidth {
 			schedWidth = len(sched)
 		}
-		
+
 		isDraft := m.Enabled != nil && !*m.Enabled
 		isActive := false
 		if dbStore != nil {
@@ -169,7 +169,7 @@ func runList() {
 		headerStyle.Render(pad("NEXT RUN", nextRunWidth)),
 		headerStyle.Render("FILE"),
 	)
-	
+
 	fmt.Printf("  %s%s%s%s%s\n",
 		headerStyle.Render(pad(strings.Repeat("-", 6), nameWidth)),
 		headerStyle.Render(pad(strings.Repeat("-", 5), stateWidth)),
@@ -206,18 +206,20 @@ func runList() {
 			stateText = "Down"
 			stateRender = stoppedStyle.Render(stateText)
 		}
-		
+
 		// Unstyled length calculation for perfect padding
 		// Fix because "▶" is 3 bytes but 1 rune width in some terminals, but let's use runes
 		runePadding := stateWidth - len([]rune(stateText))
-		if runePadding < 0 { runePadding = 0 }
+		if runePadding < 0 {
+			runePadding = 0
+		}
 		statePadded := stateRender + strings.Repeat(" ", runePadding)
 
 		sched := engine.ExtractSchedule(m)
 		cronExpr, err := engine.ParseToCron(sched)
 		nextRunText := ""
 		nextRunRender := ""
-		
+
 		if isDraft {
 			nextRunText = "-"
 			nextRunRender = idleStyle.Render(nextRunText)
@@ -255,7 +257,7 @@ func runList() {
 			nameStyle.Render(displayFile),
 		)
 	}
-	
+
 	if dbStore != nil {
 		dbStore.Close()
 	}

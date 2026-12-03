@@ -16,6 +16,15 @@ var rootCmd = &cobra.Command{
 	Short:   "Minion is an AI web monitoring agent",
 	Version: "4.6.0",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		// The transition markers (MINION_DAEMON_SPAWNED / MINION_TRANSITION)
+		// are single-shot: they are consumed by the exact process they were
+		// set for and then removed, so ordinary commands spawned later —
+		// including from this process — reconcile normally instead of
+		// inheriting a skip.
+		inTransitionWindow := daemonSpawnedByDetach() || spawnedByTransition()
+		os.Unsetenv(daemonSpawnedEnv)
+		os.Unsetenv(transitionEnv)
+
 		// The `run` family skips reconciliation ONLY when it was spawned
 		// inside a coordinated flag-write + boot window: the detached
 		// daemon child (up's boot) or a TUI toggle that has already
@@ -23,7 +32,7 @@ var rootCmd = &cobra.Command{
 		// user-invoked `run`, `run -d`, `run <file>`, or inline run still
 		// reconciles: it either starts a daemon that must see truth, or
 		// is an ordinary observing command.
-		if cmd.Name() == "run" && (daemonSpawnedByDetach() || spawnedByTransition()) {
+		if cmd.Name() == "run" && inTransitionWindow {
 			return nil
 		}
 		// Show truth no matter what: before any command, if the scheduler

@@ -2,6 +2,8 @@ package minion
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,9 +59,16 @@ If key=value assignments are provided, it runs an ephemeral minion synchronously
 		checkPIDLock()
 
 		if detached {
-			if !runDetached() {
-				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup."))
-				os.Exit(1)
+			if !config.DaemonOwnerProven() {
+				switch runDetached() {
+				case bootOK:
+					// daemon confirmed
+				case bootAlreadyRunning:
+					fmt.Println("Another scheduler is already running for this state directory.")
+				default:
+					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup."))
+					os.Exit(1)
+				}
 			}
 			return nil
 		}
@@ -144,17 +154,30 @@ func writeInlineResults(w io.Writer, items []types.Item) error {
 	return nil
 }
 
-func checkPIDLock() {
-	if isDaemonRunning() {
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Daemon is already running."))
-		os.Exit(1)
+// newBootToken generates the per-launch incarnation token embedded in the
+// ack record, binding a readiness ack to the exact launch that spawned the
+// child (retained records and recycled PIDs cannot satisfy a later launch).
+func newBootToken() string {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		// No stronger value available; uniqueness across concurrent
+		// launches is what matters, and the pid prefix already scopes it.
+		return fmt.Sprintf("%d%d", os.Getpid(), time.Now().UnixNano())
 	}
-	// Uncertainty with a pid file present means we cannot prove the old
-	// daemon is gone (unreadable/unclassifiable record). Starting a second
-	// master would erase the live worker's job rows; refuse instead.
-	if config.ProbeDaemonState() == config.DaemonProbeUncertain && config.PIDFilePresent() {
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Cannot verify the state of a recorded daemon: the PID file exists but is unreadable. Refusing to start a second scheduler.")) 
-		os.Exit(1)
+	return hex.EncodeToString(buf)
+}
+
+func checkPIDLock() {
+	// Refuse only with EVIDENCE of a serving owner: the lifetime lock is
+	// held by a live process, or the probe classifies the recorded
+	// process as Alive. Unverifiable records (unreadable, stale,
+	// probe-Unsupported) must NOT block an explicit start — the child's
+	// lifetime lock arbitrates where coordination exists, and refusing on
+	// a stale record would leave every lost state file unrecoverable.
+	// Exit 3 = adoption semantics for a `run -d` parent.
+	if config.DaemonOwnerProven() {
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render("Another scheduler is already running for this state directory."))
+		os.Exit(3)
 	}
 }
 
@@ -182,88 +205,143 @@ func selfBootTime() string {
 	return fields[19]
 }
 
-func runDetached() bool {
+// bootOutcome describes how a detached boot attempt ended.
+type bootOutcome int
+
+const (
+	bootFailed bootOutcome = iota // child never proved a boot
+	// bootAlreadyRunning: the child refused because a live scheduler
+	// already owns the state directory. The activation is legitimate —
+	// the running master will adopt the freshly written flags — so
+	// callers must NOT roll back or flip anything.
+	bootAlreadyRunning
+	bootOK
+)
+
+func runDetached() bootOutcome {
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Printf("Failed to get executable path: %v\n", err)
 		os.Exit(1)
 	}
 
+	// Incarnation token: binds the ack to THIS launch. A retained ack
+	// record from an earlier boot — even one whose pid later matches a
+	// recycled PID — can never satisfy this launch's readiness check.
+	bootToken := newBootToken()
 	cmd := exec.Command(exe, "run")
-	cmd.Env = append(os.Environ(), daemonSpawnedEnv+"=1")
+	cmd.Env = append(os.Environ(), daemonSpawnedEnv+"=1", "MINION_BOOT_TOKEN="+bootToken)
 	setSysProcAttr(cmd)
 
 	logFile, err := os.OpenFile(config.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 	if err != nil {
 		fmt.Printf("Failed to open log file: %v\n", err)
-		os.Exit(1)
+		// Carry the error back to the caller so its rollback can flip
+		// freshly written flags instead of exiting with them set.
+		return bootFailed
 	}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 
 	if err := cmd.Start(); err != nil {
 		fmt.Printf("Failed to start daemon: %v\n", err)
-		os.Exit(1)
+		return bootFailed
 	}
 
-	// Wait until the freshly started child proves it booted. The daemon
-	// writes its PID file and an ack record (<pid> <bootTime>) at startup;
-	// the pid file can be transient, while the ack persists for the parent
-	// to read. An ack of "<pid> <bootTime> done" means the daemon finished
-	// its first empty-fleet loop and exited normally — a bare ack without
-	// the marker with the PID file gone means the child died mid-boot (its
-	// deferred cleanup removed the PID file) and must NOT count as
-	// success. Success:
-	//   - the ack's record matches the live PID file and the probe says
-	//     alive (owned daemon, boot complete);
-	//   - or the ack carries the done marker and the PID file is gone
-	//     (booted, empty fleet, normal idle exit).
-	// A foreign instance's pid record never counts as ready: our child's
-	// ack must match it.
-	_ = os.Remove(config.AckPath) // clear stale acks from earlier boots
-	// NOTE: a bare ack + alive-but-mismatched record (a foreign instance
-	// clobbering the PID file) keeps waiting: the child republishes its
-	// record or the parent times out and flips touched minions Down.
+	// Watch the child directly: a child that dies of a crash or nonzero
+	// exit without writing its ack must not force the parent to wait out
+	// the full readiness window. A clean exit-0 still depends on its ack
+	// (the done marker is written just before a normal idle exit), so it
+	// can never fast-fail. Process.Wait blocks until exit; the goroutine
+	// just parks until then. On success paths the parent exits quickly
+	// and the daemon re-parents to init.
+	childExit := make(chan int, 1)
+	go func() {
+		code := 0
+		if err := cmd.Wait(); err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+				if code < 0 {
+					code = 1 // signaled / killed: treat as boot failure
+				}
+			} else {
+				code = 1
+			}
+		}
+		childExit <- code
+	}()
+
+	// Wait until the freshly started child proves it booted. Readiness is
+	// anchored to THIS launch only: the child writes its ack record
+	// (<pid> <bootTime> <bootToken> [" done"]) after its store is
+	// initialized, and the parent accepts it only when the pid matches the
+	// child it just spawned AND the record carries this launch's token —
+	// recycled PIDs or retained records from earlier boots can never
+	// satisfy it. The ack is deliberately never deleted by the parent:
+	// ownership, not file state, decides validity.
+	childPid := cmd.Process.Pid
 	pollCap := 300 // ~30s, wide enough for slow boots (large masks.yaml)
-	for i := 0; i < pollCap; i++ {
+	ackOwned := func() (owned bool, done bool) {
 		ackBytes, _ := os.ReadFile(config.AckPath)
-		ackRecord := strings.TrimSpace(string(ackBytes))
-		pidBytes, _ := os.ReadFile(config.PIDPath)
-		pidRecord := strings.TrimSpace(string(pidBytes))
-		if ackRecord != "" {
-			ackFields := strings.Fields(ackRecord)
-			ackBase, ackDone := ackRecord, false
-			if len(ackFields) == 3 && ackFields[2] == "done" {
-				ackBase = ackFields[0] + " " + ackFields[1]
-				ackDone = true
-			}
-			if pidRecord == ackBase {
-				if config.ProbeDaemonState() == config.DaemonProbeAlive {
-					_ = os.Remove(config.AckPath)
-					return true
+		fields := strings.Fields(strings.TrimSpace(string(ackBytes)))
+		if len(fields) < 3 || fields[0] != strconv.Itoa(childPid) || fields[2] != bootToken {
+			return false, false
+		}
+		if fields[len(fields)-1] == "done" {
+			return true, true
+		}
+		return true, false
+	}
+	for i := 0; i < pollCap; i++ {
+		owned, done := ackOwned()
+		if owned && done && !config.PIDFilePresent() {
+			// Our child acked, marked its normal empty-fleet exit, and
+			// cleaned its PID file. Checked before the probe: an exited
+			// child is "dead by probe" but a successful idle boot here.
+			return bootOK
+		}
+		if owned { // ack names our child: it reached post-init boot
+			switch config.ProbeDaemonState() {
+			case config.DaemonProbeAlive:
+				return bootOK
+			case config.DaemonProbeConfirmedDead:
+				// Acked and now provably dead: the child initialized,
+				// then died before serving (crash or SIGTERM).
+				return bootFailed
+			case config.DaemonProbeUnsupported:
+				// The platform cannot classify liveness (Windows): the
+				// ack names our child, which only happens after its
+				// store initialized. Same visibility as upstream there.
+				if config.PIDFilePresent() {
+					return bootOK
 				}
-				if config.ProbeDaemonState() == config.DaemonProbeConfirmedDead {
-					// Acked and now provably dead: mid-boot death.
-					_ = os.Remove(config.AckPath)
-					return false
+			}
+		}
+		select {
+		case code := <-childExit:
+			// The child is definitely gone. Classify by evidence:
+			//   - exit 3 with no owned ack: refusal because a PROVEN live
+			//     owner answered first (lifetime lock held / probe Alive)
+			//     → adoption, keep the flags;
+			//   - exit 0 with no owned ack: the child's gate saw a proven
+			//     owner and never spawned a daemon → adoption as well;
+			//   - every other nonzero exit (incl. 4, coordination
+			//     unavailable): failed boot, honest rollback;
+			//   - exit 0 WITH an owned ack but no done marker: the child
+			//     initialized, then terminated orderly (e.g. SIGTERM)
+			//     without serving → failed boot (fast, not a timeout).
+			if !owned {
+				if code == 3 || code == 0 {
+					return bootAlreadyRunning
 				}
+				return bootFailed
 			}
-			if ackDone && !config.PIDFilePresent() {
-				// Child acked and completed a normal empty-fleet exit.
-				_ = os.Remove(config.AckPath)
-				return true
-			}
-			if !ackDone && !config.PIDFilePresent() {
-				// Acked but the PID file vanished without the done
-				// marker: the child died mid-boot.
-				_ = os.Remove(config.AckPath)
-				return false
-			}
+			return bootFailed
+		default:
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	_ = os.Remove(config.AckPath)
-	return false
+	return bootFailed
 }
 
 func queueMinionRun(filename string) {
@@ -301,7 +379,14 @@ func queueMinionRun(filename string) {
 	fmt.Printf("%s\n", successStyle.Render(fmt.Sprintf("Running %s...", displayName)))
 
 	if !isDaemonRunning() {
-		if !runDetached() {
+		switch runDetached() {
+		case bootOK:
+			// start confirmed
+		case bootAlreadyRunning:
+			// A live master surfaced during the boot window; it adopts
+			// the queued run on its next tick.
+			fmt.Println("Another scheduler is already running; the queued run stays queued for it.")
+		default:
 			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup. The queued run stays queued and will execute on the next successful start."))
 			os.Exit(1)
 		}
@@ -337,6 +422,26 @@ func logMessage(level, minionName, msg string) {
 }
 
 func runDaemon() {
+	// The parent that spawned this child passes a per-launch token used in
+	// the ack record; direct invocations simply boot without one.
+	bootToken := os.Getenv("MINION_BOOT_TOKEN")
+
+	// One scheduler owns a state directory for its whole lifetime. The
+	// kernel releases this flock when the holder dies (even SIGKILL), so
+	// a lost or unreadable PID file can never allow a second master.
+	// Exit codes are evidence for the spawn parent: 4 = coordination
+	// unavailable (an honest failure, never an adoption), 3 = a proven
+	// live owner exists (contention).
+	held, err := config.TryAcquireDaemonLock()
+	if err != nil {
+		fmt.Println("Scheduler lock unavailable; refusing to boot without coordination.")
+		os.Exit(4)
+	}
+	if !held {
+		fmt.Println("Another scheduler daemon already owns this state directory. Not starting a second one.")
+		os.Exit(3)
+	}
+
 	pidRecord := fmt.Sprintf("%d", os.Getpid())
 	if bootTime := selfBootTime(); bootTime != "" {
 		pidRecord = fmt.Sprintf("%d %s", os.Getpid(), bootTime)
@@ -344,10 +449,6 @@ func runDaemon() {
 	if err := os.WriteFile(config.PIDPath, []byte(pidRecord), 0644); err != nil {
 		fmt.Printf("Warning: Failed to write PID file: %v\n", err)
 	}
-	// Boot handshake: the parent that spawned us waits for this record. It
-	// is deliberately NOT removed here — even an idle-exit within the
-	// first tick leaves evidence that a daemon booted and finished.
-	_ = os.WriteFile(config.AckPath, []byte(pidRecord), 0600)
 	defer os.Remove(config.PIDPath)
 
 	timeStr := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(time.Now().Format("2006-01-02 15:04:05"))
@@ -364,6 +465,15 @@ func runDaemon() {
 
 	_ = dbStore.ClearActiveJobs()
 	_ = dbStore.ClearAbortQueue()
+
+	// Boot handshake: the store is up and the fleet is about to be
+	// synced. Written only AFTER initialization so a child that dies
+	// during setup never acks a failed boot. Deliberately NOT removed
+	// here — the parent validates ownership (its own child's pid +
+	// token), never by presence alone, and the ` done` marker below
+	// marks a normal empty-fleet exit.
+	ackRecord := pidRecord + " " + bootToken
+	_ = os.WriteFile(config.AckPath, []byte(ackRecord), 0600)
 
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
@@ -404,7 +514,7 @@ func runDaemon() {
 					// that spawned us can tell this apart from a mid-boot
 					// death (which leaves the ack without the marker).
 					// Written before the deferred PID-file removal.
-					_ = os.WriteFile(config.AckPath, []byte(pidRecord+" done"), 0600)
+					_ = os.WriteFile(config.AckPath, []byte(pidRecord+" "+bootToken+" done"), 0600)
 					return
 				}
 			}

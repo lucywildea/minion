@@ -47,6 +47,15 @@ func procBootTime(pid int) (state byte, bootTime string, status procStatus) {
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		if os.IsNotExist(err) {
+			// Distinguish "this pid is gone" from "the proc filesystem
+			// is unusable here": if the same read fails for OUR OWN
+			// pid, absence is an environment fact, not process
+			// evidence. Only a readable self record licenses procGone.
+			if pid != os.Getpid() {
+				if _, _, selfStatus := procBootTime(os.Getpid()); selfStatus == procGone {
+					return 0, "", procReadError
+				}
+			}
 			return 0, "", procGone
 		}
 		return 0, "", procReadError
@@ -204,7 +213,7 @@ func DaemonOwnerProven() bool {
 	if daemonDoneAck() {
 		return false
 	}
-	return DaemonLockHeld() || ProbeDaemonState() == DaemonProbeAlive
+	return DaemonLockOwned() || ProbeDaemonState() == DaemonProbeAlive
 }
 
 // DaemonVerifiedDead reports that no lock is held and the recorded process
@@ -221,8 +230,20 @@ func DaemonVerifiedDead() bool {
 // dead. Everything weaker — including a probe that says dead while a live
 // process still holds the lock, or an unreadable record — is Uncertain.
 func VerifiedDeadState() DaemonProbe {
-	if DaemonVerifiedDead() {
+	if DaemonLockHeld() {
+		return DaemonProbeUncertain
+	}
+	switch ProbeDaemonState() {
+	case DaemonProbeConfirmedDead:
 		return DaemonProbeConfirmedDead
+	case DaemonProbeUncertain:
+		// No lifetime-lock holder exists, so no master can be serving
+		// this state directory. If the PID file is gone as well, every
+		// trace of a daemon vanished with its exit: Up flags can never
+		// run again and are stale by fact, not by guess.
+		if !PIDFilePresent() {
+			return DaemonProbeConfirmedDead
+		}
 	}
 	return DaemonProbeUncertain
 }
@@ -261,23 +282,13 @@ func VerifyRecordOwnership(pid int, recordedBootTime string) bool {
 }
 
 // DaemonRunning reports whether a scheduler is believed to be running for
-// this state directory. The master's lifetime lock is the most reliable
-// signal: the kernel releases it only when the holder dies, so a held
-// lock means a live scheduler even if the PID file is lost or unreadable.
-// Without it, fall back to the probe: Alive counts as running; on
-// Unsupported platforms a present PID file does too (false "Up" beats
-// wrongly killing schedules, and treating that as not-running would
-// spawn a second master over a live one).
+// this state directory. The master's lifetime lock is the primary signal:
+// the kernel releases it only when the holder dies, so a held lock means a
+// live scheduler even if the PID file is lost or unreadable. A probe
+// classification of Alive also counts. A present PID file on a
+// probe-Unsupported platform does NOT: the file outlives every crash, and
+// treating it as a running master strands one-shot runs forever. The
+// lifetime lock — a kernel mutex on Windows — is the authority there.
 func DaemonRunning() bool {
-	if DaemonLockHeld() {
-		return true
-	}
-	state := ProbeDaemonState()
-	if state == DaemonProbeAlive {
-		return true
-	}
-	if state == DaemonProbeUnsupported && PIDFilePresent() {
-		return true
-	}
-	return false
+	return DaemonLockHeld() || ProbeDaemonState() == DaemonProbeAlive
 }

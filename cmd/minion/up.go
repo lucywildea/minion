@@ -80,8 +80,31 @@ Usage:
 		// job here is only the Down→Up transition, which requires there
 		// to be no serving owner to adopt it.
 		if config.DaemonOwnerProven() {
-			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Another scheduler is already running for this state directory."))
-			os.Exit(1)
+			// A serving master adopts new flags on its next tick — but a
+			// master with an EMPTY fleet (flags, active jobs and queue
+			// all empty) is draining through its idle-exit grace and
+			// will never adopt anything. Refuse only in that case.
+			busyFleet := false
+			if active, aerr := dbStore.GetActiveMinions(); aerr == nil {
+				for _, isActive := range active {
+					if isActive {
+						busyFleet = true
+						break
+					}
+				}
+			}
+			if jobs, jerr := dbStore.GetActiveJobs(); jerr == nil && len(jobs) > 0 {
+				busyFleet = true
+			}
+			if queued, qerr := dbStore.GetRunQueue(); qerr == nil && len(queued) > 0 {
+				busyFleet = true
+			}
+			if !busyFleet {
+				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Another scheduler is already running for this state directory."))
+				os.Exit(1)
+			}
+			// else: fall through — flags are written and the running
+			// master adopts them on its next tick.
 		}
 
 		var touched []struct {
@@ -128,7 +151,7 @@ Usage:
 		}
 
 		if !config.DaemonOwnerProven() {
-			outcome := runDetached()
+			outcome := runDetached(func() { unlock(); unlock = func() {} })
 			if outcome == bootAlreadyRunning {
 				// A live master surfaced between the readiness check and
 				// the boot: the flags just written are its authority to

@@ -140,11 +140,18 @@ func (m *model) tuiEnsureScheduler() bool {
 // the same reconcile-and-boot rules the CLI uses; on a failed boot the flip
 // is rolled back so a false Up never survives.
 func (m *model) tuiToggle(filename string) {
+	m.notice = ""
+	stopDaemon := false
 	m.lockedTransition(func() {
 		m.reconcileBeforeTransition()
 		currentState := m.db.GetMinionStatus(filename)
 		newState := !currentState
-		_ = m.db.SetMinionStatus(filename, newState)
+		if err := m.db.SetMinionStatus(filename, newState); err != nil {
+			// A silent failed write would leave the screen claiming a
+			// state the database never accepted. Say it.
+			m.userNotice("Toggle failed: could not save the new state; nothing changed.")
+			return
+		}
 		if newState {
 			m.upCount++
 			if !m.tuiEnsureScheduler() {
@@ -154,13 +161,36 @@ func (m *model) tuiToggle(filename string) {
 			}
 		} else {
 			m.upCount--
-			if m.upCount <= 0 && config.DaemonOwnerProven() {
-				c := exec.Command(os.Args[0], "down")
-				_ = c.Run()
-				m.daemonRunning = false
+			// Retirement is decided from DB truth, never the cached
+			// counter: minions started by the CLI (or another TUI) are
+			// invisible to upCount, and killing the daemon while ANY
+			// schedule is still active strands it silently.
+			stillServing := false
+			if active, err := m.db.GetActiveMinions(); err == nil {
+				for _, isActive := range active {
+					if isActive {
+						stillServing = true
+						break
+					}
+				}
+			} else {
+				// Cannot read truth: do not retire on a guess.
+				stillServing = true
+			}
+			if !stillServing {
+				stopDaemon = true
 			}
 		}
 	})
+	// Retirement goes out AFTER the scheduler lock is released: `down`
+	// waits for the daemon to exit, and the daemon's own shutdown may
+	// take that same lock. Spawning it inside the locked window is a
+	// guaranteed three-way cycle (TUI → down → daemon → lock).
+	if stopDaemon && config.DaemonOwnerProven() {
+		c := exec.Command(os.Args[0], "down")
+		_ = c.Run()
+		m.daemonRunning = false
+	}
 }
 
 // tuiQueueRun queues a one-shot run and ensures an executor exists using
@@ -170,13 +200,17 @@ func (m *model) tuiToggle(filename string) {
 // keeps claiming "running" for a job whose daemon died, and trusting it
 // strands exactly the crashed jobs this operation must resume.
 func (m *model) tuiQueueRun(filename string) {
+	m.notice = ""
 	m.lockedTransition(func() {
 		m.reconcileBeforeTransition()
 		if active, err := m.db.GetActiveJobs(); err == nil && active[filename] {
 			m.userNotice("Run declined: the minion is already running.")
 			return
 		}
-		_ = m.db.QueueRun(filename)
+		if err := m.db.QueueRun(filename); err != nil {
+			m.userNotice("Run failed: the queue write was rejected; nothing was scheduled.")
+			return
+		}
 		if !m.tuiEnsureScheduler() {
 			m.userNotice("The run stays queued and will execute on the next successful scheduler start.")
 		}

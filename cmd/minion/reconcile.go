@@ -25,6 +25,17 @@ func daemonSpawnedByDetach() bool {
 	return os.Getenv(daemonSpawnedEnv) == "1"
 }
 
+// daemonSpawnedThisProcess remembers the marker after the root hook
+// consumes it: the env var is single-shot and unset before RunE, but the
+// boot gate in runDaemon still needs to know this process IS that child.
+var daemonSpawnedThisProcess bool
+
+// transitionThisProcess is the same remembered grade for the TUI-spawned
+// transition child: its parent already reconciled and still HOLDS the
+// scheduler lock across this boot (that lock IS the coordination), so the
+// child must not fence against its own parent and deadlock.
+var transitionThisProcess bool
+
 // spawnedByTransition reports whether this process was spawned by a
 // flag-writing parent inside its own coordinated write+boot window.
 func spawnedByTransition() bool {
@@ -57,9 +68,13 @@ func reconcileStaleSchedules(dbStore *store.Store, probe func() config.DaemonPro
 			if !isActive {
 				continue
 			}
-			if err := dbStore.SetMinionStatus(name, false); err == nil {
-				reverted++
+			if err := dbStore.SetMinionStatus(name, false); err != nil {
+				// A flag that cannot be reverted would be RESURRECTED by
+				// any daemon booted from here. Refuse to pretend the
+				// repair succeeded; callers must not boot.
+				return reverted, err
 			}
+			reverted++
 		}
 	}
 

@@ -21,7 +21,9 @@ var rootCmd = &cobra.Command{
 		// set for and then removed, so ordinary commands spawned later —
 		// including from this process — reconcile normally instead of
 		// inheriting a skip.
-		inTransitionWindow := daemonSpawnedByDetach() || spawnedByTransition()
+		daemonSpawnedThisProcess = daemonSpawnedByDetach()
+		transitionThisProcess = spawnedByTransition()
+		inTransitionWindow := daemonSpawnedThisProcess || transitionThisProcess
 		os.Unsetenv(daemonSpawnedEnv)
 		os.Unsetenv(transitionEnv)
 

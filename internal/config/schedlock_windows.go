@@ -85,3 +85,11 @@ func DaemonLockHeld() bool {
 	syscall.CloseHandle(syscall.Handle(h))
 	return true
 }
+
+// DaemonLockOwned is the definite grade of "held" on Windows: the named
+// mutex exists and can be opened. Open failure is genuine evidence of
+// absence here (mutexes are kernel objects, not files that can go
+// unreadable), so it maps directly to the unix semantics.
+func DaemonLockOwned() bool {
+	return DaemonLockHeld()
+}

@@ -65,22 +65,25 @@ type model struct {
 	width  int
 	height int
 
-	mainH  int
+	mainH int
 
 	logViewport     viewport.Model
 	builderViewport viewport.Model
 	logSpinner      spinner.Model
 	tailing         bool
 	logContent      string
+	// notice is the footer status line: declines, failed spawns and
+	// rollbacks render here on EVERY screen (dashboard and detail alike).
+	notice string
 
 	help help.Model
 	keys keyMap
 
-	builderData   *builderData
-	builderRows   []builderRow
-	builderCursor int
-	builderOffset int
-	listOffset    int
+	builderData     *builderData
+	builderRows     []builderRow
+	builderCursor   int
+	builderOffset   int
+	listOffset      int
 	editMode        bool
 	addStepMode     bool
 	addSubItemIdx   int
@@ -88,8 +91,8 @@ type model struct {
 	confirmDelete   bool
 	dirty           bool
 	sugHighlight    int
-	textInput     textinput.Model
-	textArea      textarea.Model
+	textInput       textinput.Model
+	textArea        textarea.Model
 
 	db *store.Store
 
@@ -98,9 +101,9 @@ type model struct {
 	workers         map[string][]string
 	focusFilename   string
 
-	charTick      int
-	isBlinking    bool
-	blinkEnd      int
+	charTick   int
+	isBlinking bool
+	blinkEnd   int
 }
 
 type PublicModel interface {
@@ -125,7 +128,7 @@ func newModel() model {
 	ti.Prompt = "> "
 	ti.PromptStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
 	ti.TextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
-	
+
 	ta := textarea.New()
 	ta.ShowLineNumbers = false
 	ta.Prompt = "┃ "
@@ -145,22 +148,21 @@ func newModel() model {
 		fmt.Fprintf(os.Stderr, "Warning: failed to open store: %v\n", err)
 	}
 
-		m := model{
-			state:           stateDashboard,
-			logSpinner:      s,
-			help:            help.New(),
-			keys:            keys,
-			textInput:       ti,
-			textArea:        ta,
-			builderViewport: bv,
-			db:              db,
-			stoppingMinions: make(map[string]bool),
-			characterStates: make(map[string]character.Data),
-			bosses:          make(map[string][]string),
-			workers:         make(map[string][]string),
-			sugHighlight:    -1,
-
-		}
+	m := model{
+		state:           stateDashboard,
+		logSpinner:      s,
+		help:            help.New(),
+		keys:            keys,
+		textInput:       ti,
+		textArea:        ta,
+		builderViewport: bv,
+		db:              db,
+		stoppingMinions: make(map[string]bool),
+		characterStates: make(map[string]character.Data),
+		bosses:          make(map[string][]string),
+		workers:         make(map[string][]string),
+		sugHighlight:    -1,
+	}
 
 	m.loadState()
 	return m
@@ -253,12 +255,12 @@ func generateBuilderRows(data *builderData) []builderRow {
 	if data == nil {
 		return rows
 	}
-	
+
 	rows = append(rows, builderRow{Type: rowName, StepIndex: -1, TargetIndex: -1, Field: "Name", Label: "name", Value: data.Name})
 	rows = append(rows, builderRow{Type: rowEnabled, StepIndex: -1, TargetIndex: -1, Field: "Enabled", Label: "enabled", Value: fmt.Sprintf("%t", data.Enabled)})
 
 	rows = append(rows, builderRow{Type: rowAddStep, StepIndex: -2, TargetIndex: -1, Label: "[ + Add Step ]"})
-	
+
 	for i, step := range data.Steps {
 		header := builderRow{Type: rowStepHeader, StepIndex: i, TargetIndex: -1, Label: string(step.Type())}
 
@@ -293,7 +295,7 @@ func (m *model) refreshBuilderRows() {
 	if m.builderData == nil {
 		return
 	}
-	
+
 	m.builderRows = generateBuilderRows(m.builderData)
 	if m.builderCursor >= len(m.builderRows) {
 		m.builderCursor = len(m.builderRows) - 1

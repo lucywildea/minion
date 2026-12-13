@@ -97,7 +97,10 @@ func runReconcile() {
 	}
 	defer dbStore.Close()
 
-	reverted, _ := reconcileStaleSchedules(dbStore, config.ProbeDaemonState)
+	// VerifiedDeadState, not the raw probe: a live process holding the
+	// lifetime lock makes the state Uncertain even when a tampered PID
+	// file misclassifies, and Uncertain never authorizes repair.
+	reverted, _ := reconcileStaleSchedules(dbStore, config.VerifiedDeadState)
 	if reverted > 0 {
 		// Notice goes to stderr: inline runs stream canonical YAML results
 		// on stdout, and this must never become a phantom document.

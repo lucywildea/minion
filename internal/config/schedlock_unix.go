@@ -63,22 +63,8 @@ func TryLockScheduler() (unlock func(), acquired bool, err error) {
 // (which owns the *os.File) is retained in a package variable for the
 // daemon's entire process lifetime, so the runtime's file finalizer can
 // never close the descriptor and silently drop the flock while the master
-// DaemonOwnerProven reports evidence that a scheduler is provably serving
-// this state directory right now: the lifetime lock is held by a live
-// process, or the probe classifies the recorded process as Alive. A present
-// PID file on a probe-Unsupported platform is deliberately NOT proof — it
-// cannot be evidence to skip a boot or refuse an explicit start.
-func DaemonOwnerProven() bool {
-	return DaemonLockHeld() || ProbeDaemonState() == DaemonProbeAlive
-}
-
-// DaemonVerifiedDead reports that no lock is held and the recorded process
-// is provably dead. Only this classification may authorize destructive
-// repair (flipping schedules Down, clearing job rows) in ANY consumer —
-// CLI reconcile, in-lock re-reconcile and the TUI all use this one rule.
-func DaemonVerifiedDead() bool {
-	return !DaemonLockHeld() && ProbeDaemonState() == DaemonProbeConfirmedDead
-}
+// DaemonOwnerProven and DaemonVerifiedDead live in daemon_probe.go so every
+// platform shares one classification rule.
 
 func TryAcquireDaemonLock() (bool, error) {
 	unlock, acquired, err := lockPathImpl(DaemonLockPath, false)
@@ -87,6 +73,17 @@ func TryAcquireDaemonLock() (bool, error) {
 	}
 	daemonLockHandle = unlock // anchored for the acquirer's process lifetime
 	return true, nil
+}
+
+// ReleaseDaemonLock drops the lifetime lock early — used by the normal
+// idle shutdown so the next activating writer sees no serving owner.
+func ReleaseDaemonLock() bool {
+	if daemonLockHandle == nil {
+		return false
+	}
+	daemonLockHandle()
+	daemonLockHandle = nil
+	return true
 }
 
 // DaemonLockHeld reports whether some live process currently owns the

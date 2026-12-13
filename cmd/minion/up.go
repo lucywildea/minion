@@ -58,7 +58,7 @@ Usage:
 		// Re-reconcile INSIDE the lock: the daemon may have died between the
 		// pre-run hook and this lock acquisition, and the flag writes below
 		// must not resurrect schedules from before that death.
-		if reverted, _ := reconcileStaleSchedules(dbStore, config.ProbeDaemonState); reverted > 0 {
+		if reverted, _ := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); reverted > 0 {
 			fmt.Fprintln(os.Stderr,
 				fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
 		}
@@ -71,6 +71,17 @@ Usage:
 			os.Exit(1)
 		} else {
 			f.Close()
+		}
+
+		// A proven live scheduler already owns this state directory:
+		// refuse WITHOUT writing flags. Reporting "is Up" while a master
+		// is mid-idle-exit (or otherwise not adopting this write) is
+		// exactly how flags get stranded on a dead scheduler — the CLI's
+		// job here is only the Down→Up transition, which requires there
+		// to be no serving owner to adopt it.
+		if config.DaemonOwnerProven() {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Another scheduler is already running for this state directory."))
+			os.Exit(1)
 		}
 
 		var touched []struct {

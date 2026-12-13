@@ -158,6 +158,75 @@ func ProbeDaemonState() DaemonProbe {
 	}
 }
 
+// ProbeProcessPID classifies one specific process, independent of any PID
+// file: Alive (present, not zombie), ConfirmedDead (gone/zombie), or
+// Unsupported when the platform has no usable per-process probe.
+func ProbeProcessPID(pid int) DaemonProbe {
+	state, _, status := procBootTime(pid)
+	switch status {
+	case procGone:
+		return DaemonProbeConfirmedDead
+	case procReadError:
+		return DaemonProbeUnsupported
+	}
+	if state == 'Z' {
+		return DaemonProbeConfirmedDead
+	}
+	return DaemonProbeAlive
+}
+
+// daemonDoneAck reports whether the ack file currently published by this
+// state directory carries the ` done` marker — a daemon that finished (or
+// is finishing) a normal empty-fleet exit. Such a process must never count
+// as a serving owner, even while its OS resources are still draining.
+func daemonDoneAck() bool {
+	// Stat before read: the ack path can be anything a hostile or broken
+	// environment leaves there (a FIFO would block ReadFile forever, a
+	// directory errors). Only a regular file's content is evidence.
+	if fi, err := os.Stat(AckPath); err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	b, err := os.ReadFile(AckPath)
+	if err != nil {
+		return false
+	}
+	f := strings.Fields(string(b))
+	return len(f) > 0 && f[len(f)-1] == "done"
+}
+
+// DaemonOwnerProven reports evidence that a scheduler is provably serving
+// this state directory right now: the lifetime lock is held by a live
+// process, or the probe classifies the recorded process as Alive — and no
+// finished idle-exit ack is published. A present PID file on a
+// probe-Unsupported platform is deliberately NOT proof: it cannot be
+// evidence to skip a boot or refuse an explicit start.
+func DaemonOwnerProven() bool {
+	if daemonDoneAck() {
+		return false
+	}
+	return DaemonLockHeld() || ProbeDaemonState() == DaemonProbeAlive
+}
+
+// DaemonVerifiedDead reports that no lock is held and the recorded process
+// is provably dead. Only this classification may authorize destructive
+// repair (flipping schedules Down, clearing job rows) in ANY consumer —
+// CLI reconcile, in-lock re-reconcile and the TUI all use this one rule.
+func DaemonVerifiedDead() bool {
+	return !DaemonLockHeld() && ProbeDaemonState() == DaemonProbeConfirmedDead
+}
+
+// VerifiedDeadState narrows the daemon probe to the ONLY classification
+// that may authorize destructive repair: ConfirmedDead requires BOTH the
+// lifetime lock to be free AND the probe to classify the recorded process
+// dead. Everything weaker — including a probe that says dead while a live
+// process still holds the lock, or an unreadable record — is Uncertain.
+func VerifiedDeadState() DaemonProbe {
+	if DaemonVerifiedDead() {
+		return DaemonProbeConfirmedDead
+	}
+	return DaemonProbeUncertain
+}
+
 // daemonLockHandle anchors the master's lifetime lock on platforms with a
 // functioning flock: the unlock closure (which owns the *os.File) is kept
 // reachable for the acquirer's whole process lifetime, so the runtime's

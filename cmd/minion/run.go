@@ -282,15 +282,24 @@ func runDetached() bootOutcome {
 	childPid := cmd.Process.Pid
 	pollCap := 300 // ~30s, wide enough for slow boots (large masks.yaml)
 	ackOwned := func() (owned bool, done bool) {
-		ackBytes, _ := os.ReadFile(config.AckPath)
-		fields := strings.Fields(strings.TrimSpace(string(ackBytes)))
-		if len(fields) < 3 || fields[0] != strconv.Itoa(childPid) || fields[2] != bootToken {
+		// Only a regular file is evidence; a FIFO at the ack path would
+		// block ReadFile forever.
+		if fi, err := os.Stat(config.AckPath); err != nil || !fi.Mode().IsRegular() {
 			return false, false
 		}
-		if fields[len(fields)-1] == "done" {
-			return true, true
+		ackBytes, _ := os.ReadFile(config.AckPath)
+		fields := strings.Fields(strings.TrimSpace(string(ackBytes)))
+		if len(fields) > 0 && fields[len(fields)-1] == "done" {
+			fields = fields[:len(fields)-1]
+			done = true
 		}
-		return true, false
+		// pid first, THIS launch's token last. The boot-time field is
+		// optional: platforms without /proc record pid-only, making the
+		// ack "<pid> <token>" rather than "<pid> <bootTime> <token>".
+		if len(fields) < 2 || fields[0] != strconv.Itoa(childPid) || fields[len(fields)-1] != bootToken {
+			return false, false
+		}
+		return true, done
 	}
 	for i := 0; i < pollCap; i++ {
 		owned, done := ackOwned()
@@ -301,7 +310,11 @@ func runDetached() bootOutcome {
 			return bootOK
 		}
 		if owned { // ack names our child: it reached post-init boot
-			switch config.ProbeDaemonState() {
+			// Verify OUR CHILD's process directly, never the PID file:
+			// the file can be rewritten (foreign-pid case) after our
+			// child is dead, and a foreign record would otherwise
+			// classify Alive and fake a boot.
+			switch config.ProbeProcessPID(childPid) {
 			case config.DaemonProbeAlive:
 				return bootOK
 			case config.DaemonProbeConfirmedDead:
@@ -321,18 +334,32 @@ func runDetached() bootOutcome {
 		case code := <-childExit:
 			// The child is definitely gone. Classify by evidence:
 			//   - exit 3 with no owned ack: refusal because a PROVEN live
-			//     owner answered first (lifetime lock held / probe Alive)
-			//     → adoption, keep the flags;
-			//   - exit 0 with no owned ack: the child's gate saw a proven
-			//     owner and never spawned a daemon → adoption as well;
+			//     owner answered first (lifetime lock held / probe Alive);
+			//   - a clean exit with no owned ack: our daemon may have
+			//     finished a normal idle exit (ack lost or unwritable) —
+			//     or a gate/orderly-shutdown exit. The daemon's own log
+			//     separates them: "Shutting down" means SIGTERM'd after
+			//     serving (honest rollback), "Another scheduler" means the
+			//     gate adopted a running master (keep flags); otherwise
+			//     it idled out after a real boot (silent success);
 			//   - every other nonzero exit (incl. 4, coordination
 			//     unavailable): failed boot, honest rollback;
 			//   - exit 0 WITH an owned ack but no done marker: the child
 			//     initialized, then terminated orderly (e.g. SIGTERM)
 			//     without serving → failed boot (fast, not a timeout).
 			if !owned {
-				if code == 3 || code == 0 {
+				if code == 3 {
 					return bootAlreadyRunning
+				}
+				if code == 0 {
+					switch {
+					case logContains("Shutting down"):
+						return bootFailed
+					case logContains("Another scheduler"):
+						return bootAlreadyRunning
+					default:
+						return bootOK
+					}
 				}
 				return bootFailed
 			}
@@ -342,6 +369,81 @@ func runDetached() bootOutcome {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return bootFailed
+}
+
+// idleExitIfStillEmpty decides the normal empty-fleet exit while holding
+// the scheduler lock — the same lock every activating writer holds — so a
+// concurrent `up` can never land between the emptiness check and the
+// done-ack write:
+//   - activation wins the race first: the re-check sees a non-empty fleet
+//     and the daemon keeps serving;
+//   - the daemon wins: done is published atomically (temp+rename, immune to
+//     a planted FIFO at the ack path), and the lifetime lock is released
+//     BEFORE the scheduler lock returns, so the next writer sees no
+//     serving owner and boots a fresh master for its flags.
+//
+// Returns true when this daemon should exit.
+func idleExitIfStillEmpty(dbStore *store.Store, pidRecord, bootToken string) bool {
+	unlock, err := config.LockScheduler()
+	if err != nil {
+		// Coordination impossible: an exit could race an activation.
+		// Keep serving — a live daemon with nothing to do is harmless,
+		// a false "Up" with nothing running is not.
+		return false
+	}
+	defer unlock()
+
+	activeJobs, _ := dbStore.GetActiveJobs()
+	activeMinions, _ := dbStore.GetActiveMinions()
+	chainCount, _ := dbStore.GetChainDataCount()
+	if len(activeJobs) != 0 || len(activeMinions) != 0 || chainCount != 0 {
+		return false
+	}
+
+	tmp := config.AckPath + ".tmp"
+	if werr := os.WriteFile(tmp, []byte(pidRecord+" "+bootToken+" done"), 0600); werr == nil {
+		if rerr := os.Rename(tmp, config.AckPath); rerr != nil {
+			_ = os.Remove(tmp)
+		}
+	}
+	// No longer a serving owner from this instant: writers that acquire
+	// the scheduler lock after us must boot, not adopt.
+	config.ReleaseDaemonLock()
+	return true
+}
+
+// logContains reports whether the daemon log currently contains marker.
+// Readiness classification uses the daemon's own log lines as evidence for
+// exit shapes that leave no other trace (SIGTERM after serving prints
+// "Shutting down..."; the gate's adoption prints "Another scheduler").
+func logContains(marker string) bool {
+	b, err := os.ReadFile(config.LogPath)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(b), marker)
+}
+
+// acquireSchedulerLockBounded polls TryLockScheduler until the deadline.
+// An error means coordination is impossible (e.g. the lock path is not a
+// lockable file); busy past the budget means some process is stuck
+// mid-transition. Callers refuse in both cases instead of proceeding
+// unfenced.
+func acquireSchedulerLockBounded(wait time.Duration) (unlock func(), acquired bool, err error) {
+	deadline := time.Now().Add(wait)
+	for {
+		unlock, ok, err := config.TryLockScheduler()
+		if err != nil {
+			return nil, false, err
+		}
+		if ok {
+			return unlock, true, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, false, nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func queueMinionRun(filename string) {
@@ -366,6 +468,21 @@ func queueMinionRun(filename string) {
 		os.Exit(1)
 	}
 	defer dbStore.Close()
+
+	// Fence the queue-write + daemon boot under the scheduler lock the
+	// same way `up` does. Bounded: coordinators hold this lock only for
+	// milliseconds, so a long wait means coordination is broken and the
+	// honest answer is a refusal BEFORE anything is queued or spawned.
+	unlock, ok, lockErr := acquireSchedulerLockBounded(5 * time.Second)
+	if lockErr != nil {
+		fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; declining to run (coordination is impossible).")
+		os.Exit(1)
+	}
+	if !ok {
+		fmt.Fprintln(os.Stderr, "Warning: scheduler lock busy; declining to run (another process is mid-transition).")
+		os.Exit(1)
+	}
+	defer unlock()
 
 	if err := dbStore.QueueRun(m.Filename); err != nil {
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Failed to queue run: %v", err)))
@@ -442,6 +559,19 @@ func runDaemon() {
 		os.Exit(3)
 	}
 
+	// The scheduler lock must be operable for this daemon's whole life:
+	// every fleet sync and idle-exit decision takes it. If it cannot be
+	// opened at all (path is a directory, permissions gone), the daemon
+	// would run unfenced — scheduling flags it can never safely repair.
+	// Refuse now, as an honest coordination failure.
+	if unlock, ok, lockErr := config.TryLockScheduler(); lockErr != nil {
+		_ = ok
+		fmt.Println("Scheduler coordination unavailable (scheduler lock unopenable); refusing to start.")
+		os.Exit(4)
+	} else {
+		unlock()
+	}
+
 	pidRecord := fmt.Sprintf("%d", os.Getpid())
 	if bootTime := selfBootTime(); bootTime != "" {
 		pidRecord = fmt.Sprintf("%d %s", os.Getpid(), bootTime)
@@ -495,6 +625,7 @@ func runDaemon() {
 
 	activeCancels := &sync.Map{}
 
+	emptyTicks := 0 // consecutive empty observations (see below)
 	for {
 		select {
 		case <-ticker.C:
@@ -506,17 +637,22 @@ func runDaemon() {
 			processAbortQueue(dbStore, activeCancels)
 
 			if !ranWork {
-				activeJobs, _ := dbStore.GetActiveJobs()
-				activeMinions, _ := dbStore.GetActiveMinions()
-				chainCount, _ := dbStore.GetChainDataCount()
-				if len(activeJobs) == 0 && len(activeMinions) == 0 && chainCount == 0 {
-					// Normal idle exit: mark the boot-ack so the parent
-					// that spawned us can tell this apart from a mid-boot
-					// death (which leaves the ack without the marker).
-					// Written before the deferred PID-file removal.
-					_ = os.WriteFile(config.AckPath, []byte(pidRecord+" "+bootToken+" done"), 0600)
-					return
+				// Idle exit requires TWO consecutive empty observations:
+				// a daemon that just booted must survive long enough for
+				// the activation that woke it (or a racing `up`) to land.
+				// Then decide UNDER the scheduler lock so a concurrent
+				// activation can never interleave between the emptiness
+				// check and the done-ack write.
+				emptyTicks++
+				if emptyTicks >= 2 {
+					if idleExitIfStillEmpty(dbStore, pidRecord, bootToken) {
+						return
+					}
+					// Fleet became non-empty under the lock: activity.
+					emptyTicks = 0
 				}
+			} else {
+				emptyTicks = 0
 			}
 		case <-sigChan:
 			fmt.Println()

@@ -55,8 +55,11 @@ func (m *model) reconcileBeforeTransition() {
 }
 
 // userNotice surfaces a declination or rollback in the log viewport the
-// same way daemon log lines arrive (logMsg's Update path).
+// same way daemon log lines arrive (logMsg's Update path), AND stores it
+// as the footer notice so it is visible on every screen — a decline must
+// never be invisible just because the operator is on the detail view.
 func (m *model) userNotice(text string) {
+	m.notice = text
 	m.logContent += text + "\n"
 	m.logViewport.SetContent(m.logContent)
 	m.logViewport.GotoBottom()
@@ -162,10 +165,17 @@ func (m *model) tuiToggle(filename string) {
 
 // tuiQueueRun queues a one-shot run and ensures an executor exists using
 // fresh liveness; a failed spawn is surfaced in the log viewport instead of
-// silently stranding the queued run.
+// silently stranding the queued run. The DB — not the model's cached
+// activeJobs — decides whether the minion is already running: that cache
+// keeps claiming "running" for a job whose daemon died, and trusting it
+// strands exactly the crashed jobs this operation must resume.
 func (m *model) tuiQueueRun(filename string) {
 	m.lockedTransition(func() {
 		m.reconcileBeforeTransition()
+		if active, err := m.db.GetActiveJobs(); err == nil && active[filename] {
+			m.userNotice("Run declined: the minion is already running.")
+			return
+		}
 		_ = m.db.QueueRun(filename)
 		if !m.tuiEnsureScheduler() {
 			m.userNotice("The run stays queued and will execute on the next successful scheduler start.")
@@ -1136,12 +1146,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					selected := m.minions[m.cursor]
 					m.focusFilename = selected.Filename
 
-					if !m.activeJobs[selected.Filename] {
-						if m.db != nil {
-							// Same locked queue-or-boot operation as the
-							// detail view; no cached-liveness shortcuts.
-							m.tuiQueueRun(selected.Filename)
-						}
+					if m.db != nil {
+						// Always attempt: tuiQueueRun reconciles a
+						// dead daemon's stale active rows first and
+						// re-checks activity inside the lock, so a
+						// crashed job resumes instead of never.
+						m.tuiQueueRun(selected.Filename)
 					}
 
 					m.state = stateLogs
@@ -1261,14 +1271,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if len(m.minions) > 0 {
 					selected := m.minions[m.cursor]
 					m.focusFilename = selected.Filename
-					if !m.activeJobs[selected.Filename] {
-						if m.db != nil {
-							// One locked queue-or-boot operation, shared
-							// with the dashboard and the CLI: fresh
-							// liveness while locked, explicit outcomes,
-							// visible failure instead of a stranded queue.
-							m.tuiQueueRun(selected.Filename)
-						}
+					if m.db != nil {
+						// Always attempt: tuiQueueRun reconciles a
+						// dead daemon's stale active rows first and
+						// re-checks activity inside the lock, so a
+						// crashed job resumes instead of never.
+						m.tuiQueueRun(selected.Filename)
 					}
 					m.state = stateLogs
 					m.logContent = ""

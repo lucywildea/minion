@@ -34,6 +34,15 @@ const (
 
 // PIDFilePresent reports whether a PID file exists at all, regardless of
 // whether it can be read or parsed.
+// AckPresent reports whether a boot-handshake file exists in the state
+// directory. Our daemon always publishes one at boot; legacy-version
+// state dirs have none — the distinction that separates "our daemon is
+// gone" from "an unknown older daemon may still be running".
+func AckPresent() bool {
+	_, err := os.Stat(AckPath)
+	return err == nil
+}
+
 func PIDFilePresent() bool {
 	_, err := os.Stat(PIDPath)
 	return err == nil
@@ -176,12 +185,36 @@ func ProbeProcessPID(pid int) DaemonProbe {
 	case procGone:
 		return DaemonProbeConfirmedDead
 	case procReadError:
-		return DaemonProbeUnsupported
+		return probePIDSignal(pid)
 	}
 	if state == 'Z' {
 		return DaemonProbeConfirmedDead
 	}
 	return DaemonProbeAlive
+}
+
+// probePIDSignal classifies a pid without procfs: signal 0 answers
+// liveness on unix platforms (Linux and Darwin alike). Where the
+// platform refuses the probe entirely, the answer stays Unsupported —
+// never "dead": absence of a probe is not evidence of absence.
+func probePIDSignal(pid int) DaemonProbe {
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return DaemonProbeConfirmedDead
+	}
+	err = process.Signal(syscall.Signal(0))
+	if err == nil {
+		return DaemonProbeAlive
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "not supported") {
+		return DaemonProbeUnsupported
+	}
+	if strings.Contains(msg, "permission") || strings.Contains(msg, "operation not permitted") {
+		// Alive but not ours to signal.
+		return DaemonProbeAlive
+	}
+	return DaemonProbeConfirmedDead
 }
 
 // daemonDoneAck reports whether the ack file currently published by this
@@ -237,11 +270,12 @@ func VerifiedDeadState() DaemonProbe {
 	case DaemonProbeConfirmedDead:
 		return DaemonProbeConfirmedDead
 	case DaemonProbeUncertain:
-		// No lifetime-lock holder exists, so no master can be serving
-		// this state directory. If the PID file is gone as well, every
-		// trace of a daemon vanished with its exit: Up flags can never
-		// run again and are stale by fact, not by guess.
-		if !PIDFilePresent() {
+		// An absent PID file is ambiguous: an older-version daemon
+		// holds no lifetime lock and writes no ack, so it can be
+		// serving invisibly right now. Only a state dir that carries
+		// OUR boot handshake proves our daemon existed and is gone —
+		// legacy dirs stay Uncertain and are never repaired blindly.
+		if !PIDFilePresent() && AckPresent() {
 			return DaemonProbeConfirmedDead
 		}
 	}
@@ -290,5 +324,8 @@ func VerifyRecordOwnership(pid int, recordedBootTime string) bool {
 // treating it as a running master strands one-shot runs forever. The
 // lifetime lock — a kernel mutex on Windows — is the authority there.
 func DaemonRunning() bool {
-	return DaemonLockHeld() || ProbeDaemonState() == DaemonProbeAlive
+	if DaemonLockOwned() {
+		return true
+	}
+	return ProbeDaemonState() == DaemonProbeAlive
 }

@@ -17,6 +17,8 @@ import (
 	"minion/internal/store"
 )
 
+var pidTarget string
+
 var downCmd = &cobra.Command{
 	Use:   "down [filename|all]",
 	Short: "Unschedules a minion, or stops the entire background daemon",
@@ -32,6 +34,11 @@ Usage:
 	Args: cobra.MaximumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		config.LoadEnv()
+
+		if pidTarget != "" {
+			killDaemonTarget(pidTarget)
+			return
+		}
 
 		if len(args) == 0 {
 			killDaemon()
@@ -89,7 +96,67 @@ Usage:
 }
 
 func init() {
+	downCmd.Flags().StringVar(&pidTarget, "pid-target", "", "")
+	_ = downCmd.Flags().MarkHidden("pid-target")
 	rootCmd.AddCommand(downCmd)
+}
+
+// killDaemonTarget stops the daemon named by a pid record captured by a
+// caller BEFORE this helper was spawned (the TUI retirement). Ownership
+// is verified against the record's boot time and the signal is refused
+// quietly when the pid now belongs to a different process: a successor
+// daemon booted while retirement was in flight is never killed.
+func killDaemonTarget(record string) {
+	fields := strings.Fields(record)
+	if len(fields) == 0 {
+		return
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return
+	}
+	if runtime.GOOS != "windows" && len(fields) > 1 && !config.VerifyRecordOwnership(pid, fields[1]) {
+		return
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	// Work that arrived AFTER this retirement was decided keeps the
+	// daemon alive: a queued run or an active job means stopping now
+	// would strand real work. The daemon's own idle exit will retire
+	// it later, honestly.
+	if dbStore, derr := store.InitStore(config.DBPath); derr == nil {
+		pending := false
+		if q, qerr := dbStore.GetRunQueue(); qerr == nil && len(q) > 0 {
+			pending = true
+		}
+		if jobs, jerr := dbStore.GetActiveJobs(); jerr == nil && len(jobs) > 0 {
+			pending = true
+		}
+		dbStore.Close()
+		if pending {
+			return
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := process.Signal(syscall.Signal(0)); err != nil {
+			return // already gone, or never ours
+		}
+		err = process.Signal(syscall.SIGTERM)
+	} else {
+		exec.Command("taskkill", "/PID", fields[0]).Run()
+	}
+	if err != nil && !strings.Contains(err.Error(), "process already finished") {
+		return
+	}
+	for {
+		if err := process.Signal(syscall.Signal(0)); err != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func killDaemon() {

@@ -20,6 +20,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"minion/internal/config"
+	"minion/internal/store"
 )
 
 type logMsg string
@@ -40,18 +41,34 @@ var logChan chan string
 // across a crash must not resurrect stale schedules when it legitimizes a
 // new boot. It must run INSIDE the scheduler lock (the caller holds it),
 // so a concurrent CLI activation is fenced against this repair.
-func (m *model) reconcileBeforeTransition() {
-	if m.db == nil || !config.DaemonVerifiedDead() {
-		return
+func (m *model) reconcileBeforeTransition() bool {
+	if m.db == nil {
+		return true
+	}
+	if config.VerifiedDeadState() != config.DaemonProbeConfirmedDead {
+		return true
 	}
 	_ = m.db.ClearActiveJobs()
-	if active, err := m.db.GetActiveMinions(); err == nil {
-		for filename, isActive := range active {
-			if isActive {
-				_ = m.db.SetMinionStatus(filename, false)
+	active, err := m.db.GetActiveMinions()
+	if err != nil {
+		m.userNotice("Scheduler repair failed: could not read schedule state; nothing was started.")
+		return false
+	}
+	for filename, isActive := range active {
+		if !isActive {
+			continue
+		}
+		if err := m.db.SetMinionStatus(filename, false); err != nil {
+			// Fallback: delete the row — absence means Down, so the
+			// stale schedule cannot be resurrected by the daemon booted
+			// below. Only an undeletable row dooms the repair.
+			if derr := m.db.ClearMinionStatus(filename); derr != nil {
+				m.userNotice("Scheduler repair failed: a stale schedule could not be reverted; nothing was started.")
+				return false
 			}
 		}
 	}
+	return true
 }
 
 // userNotice surfaces a declination or rollback in the log viewport the
@@ -143,7 +160,9 @@ func (m *model) tuiToggle(filename string) {
 	m.notice = ""
 	stopDaemon := false
 	m.lockedTransition(func() {
-		m.reconcileBeforeTransition()
+		if !m.reconcileBeforeTransition() {
+			return
+		}
 		currentState := m.db.GetMinionStatus(filename)
 		newState := !currentState
 		if err := m.db.SetMinionStatus(filename, newState); err != nil {
@@ -177,6 +196,12 @@ func (m *model) tuiToggle(filename string) {
 				// Cannot read truth: do not retire on a guess.
 				stillServing = true
 			}
+			if jobs, jerr := m.db.GetActiveJobs(); jerr == nil && len(jobs) > 0 {
+				stillServing = true
+			}
+			if queued, qerr := m.db.GetRunQueue(); qerr == nil && len(queued) > 0 {
+				stillServing = true
+			}
 			if !stillServing {
 				stopDaemon = true
 			}
@@ -187,7 +212,14 @@ func (m *model) tuiToggle(filename string) {
 	// take that same lock. Spawning it inside the locked window is a
 	// guaranteed three-way cycle (TUI → down → daemon → lock).
 	if stopDaemon && config.DaemonOwnerProven() {
-		c := exec.Command(os.Args[0], "down")
+		// Bind the retirement to the daemon that exists NOW: the helper
+		// verifies the pid record's boot time before signaling, so a
+		// successor booted while this spawn was in flight is never hit.
+		record := ""
+		if b, rerr := os.ReadFile(config.PIDPath); rerr == nil {
+			record = strings.TrimSpace(string(b))
+		}
+		c := exec.Command(os.Args[0], "down", "--pid-target", record)
 		_ = c.Run()
 		m.daemonRunning = false
 	}
@@ -202,7 +234,9 @@ func (m *model) tuiToggle(filename string) {
 func (m *model) tuiQueueRun(filename string) {
 	m.notice = ""
 	m.lockedTransition(func() {
-		m.reconcileBeforeTransition()
+		if !m.reconcileBeforeTransition() {
+			return
+		}
 		if active, err := m.db.GetActiveJobs(); err == nil && active[filename] {
 			m.userNotice("Run declined: the minion is already running.")
 			return
@@ -215,6 +249,44 @@ func (m *model) tuiQueueRun(filename string) {
 			m.userNotice("The run stays queued and will execute on the next successful scheduler start.")
 		}
 	})
+	go ensureQueuedRunExecutes(filename)
+}
+
+// ensureQueuedRunExecutes closes the activation race the locked window
+// cannot see: the queue write may land while the current daemon is
+// already dying (a shutdown in flight still counts as a proven owner
+// for a few milliseconds). Poll briefly on a detached goroutine; if the
+// run is still queued and nobody proves ownership, boot a scheduler
+// for it. The UI never blocks on this.
+func ensureQueuedRunExecutes(filename string) {
+	deadline := time.Now().Add(7 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(300 * time.Millisecond)
+		dbStore, err := store.InitStore(config.DBPath)
+		if err != nil {
+			return
+		}
+		queued, qerr := dbStore.GetRunQueue()
+		dbStore.Close()
+		if qerr != nil {
+			return
+		}
+		still := false
+		for _, f := range queued {
+			if f == filename {
+				still = true
+				break
+			}
+		}
+		if !still {
+			return
+		}
+		if !config.DaemonOwnerProven() {
+			c := exec.Command(os.Args[0], "run", "-d")
+			_ = c.Run()
+			return
+		}
+	}
 }
 
 func listenForLogs(c chan string) tea.Cmd {

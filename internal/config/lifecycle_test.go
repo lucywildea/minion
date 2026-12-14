@@ -62,6 +62,7 @@ func TestProbeTriState(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("probe is Unsupported on Windows")
 	}
+	requireProcfs(t)
 	oldPID := PIDPath
 	oldLock := DaemonLockPath
 	t.Cleanup(func() { PIDPath, DaemonLockPath = oldPID, oldLock })
@@ -110,6 +111,7 @@ func TestVerifyRecordOwnership(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("probe is Unsupported on Windows")
 	}
+	requireProcfs(t)
 	child := startSleeper(t)
 	boot := procBootTimeOf(t, child.Process.Pid)
 

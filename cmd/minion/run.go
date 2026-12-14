@@ -359,8 +359,15 @@ func runDetached(onSpawned func()) bootOutcome {
 					// within milliseconds; a non-regular ack that
 					// persists past that race cannot be published to.
 					// Roll back and make sure the child we spawned is
-					// not left serving unobservably.
+					// not left serving unobservably. Wait for the kill
+					// to LAND: a caller's rollback may legitimately
+					// probe the lifetime lock, and a dying child still
+					// holds it for a few milliseconds.
 					_ = cmd.Process.Kill()
+					select {
+					case <-childExit:
+					case <-time.After(3 * time.Second):
+					}
 					return bootFailed
 				}
 			} else {
@@ -426,14 +433,7 @@ func runDetached(onSpawned func()) bootOutcome {
 						// observe: honest rollback.
 						return bootFailed
 					}
-					switch {
-					case logContainsSince(logStart, "Shutting down"):
-						return bootFailed
-					case logContainsSince(logStart, "Another scheduler"):
-						return bootAlreadyRunning
-					default:
-						return bootOK
-					}
+					return classifyExitZero(logStart)
 				}
 				return bootFailed
 			}
@@ -441,6 +441,16 @@ func runDetached(onSpawned func()) bootOutcome {
 		default:
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	// Out of patience: the child never proved a boot. Do not leave it
+	// behind to start serving after this parent already decided the
+	// activation failed (and the caller may roll its flags back). Wait
+	// for the kill to land so the child's lifetime lock is really gone
+	// when the rollback probes it.
+	_ = cmd.Process.Kill()
+	select {
+	case <-childExit:
+	case <-time.After(3 * time.Second):
 	}
 	return bootFailed
 }
@@ -457,6 +467,32 @@ func runDetached(onSpawned func()) bootOutcome {
 //     serving owner and boots a fresh master for its flags.
 //
 // Returns true when this daemon should exit.
+// publishAck writes a handshake record via temp+rename. The temp file is
+// opened O_NONBLOCK so a planted FIFO at the temp path fails immediately
+// instead of parking the writer in a syscall nobody will ever read.
+func publishAck(record string) error {
+	tmp := config.AckPath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(record)
+	cerr := f.Close()
+	if werr != nil {
+		_ = os.Remove(tmp)
+		return werr
+	}
+	if cerr != nil {
+		_ = os.Remove(tmp)
+		return cerr
+	}
+	if err := os.Rename(tmp, config.AckPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 func idleExitIfStillEmpty(dbStore *store.Store, pidRecord, bootToken string) bool {
 	// Blocking acquisition is deliberate: this wait is what serializes
 	// retirement against activation. Every activating writer holds this
@@ -481,11 +517,9 @@ func idleExitIfStillEmpty(dbStore *store.Store, pidRecord, bootToken string) boo
 		return false
 	}
 
-	tmp := config.AckPath + ".tmp"
-	if werr := os.WriteFile(tmp, []byte(pidRecord+" "+bootToken+" done"), 0600); werr == nil {
-		if rerr := os.Rename(tmp, config.AckPath); rerr != nil {
-			_ = os.Remove(tmp)
-		}
+	if werr := publishAck(pidRecord + " " + bootToken + " done"); werr != nil {
+		// Serve on: a daemon that cannot write its exit note still
+		// exits honestly; only the handshake visibility is lost.
 	}
 	// No longer a serving owner from this instant: writers that acquire
 	// the scheduler lock after us must boot, not adopt.
@@ -500,29 +534,80 @@ func idleExitIfStillEmpty(dbStore *store.Store, pidRecord, bootToken string) boo
 // "Shutting down..."; the gate's adoption prints "Another scheduler").
 // Earlier runs' lines are never evidence about this run.
 func logContainsSince(offset int64, marker string) bool {
-	b, err := os.ReadFile(config.LogPath)
-	if err != nil {
-		return false
+	return strings.Contains(logEvidenceSince(offset), marker)
+}
+
+// logEvidenceSince returns the log text that describes THIS launch: the
+// current log from offset when it holds any of our evidence markers, and
+// otherwise the rotated files too — rotation during the boot window moves
+// this launch's lines into minion.log.1+, leaving the current file empty
+// by design. A stale "Shutting down" in an OLD rotation from a previous
+// daemon is never evidence about this run, which is why rotated files are
+// consulted only when the current window holds no markers at all.
+func logEvidenceSince(offset int64) string {
+	since := ""
+	if b, err := os.ReadFile(config.LogPath); err == nil {
+		if offset > 0 && offset <= int64(len(b)) {
+			since = string(b[offset:])
+		} else {
+			since = string(b)
+		}
 	}
-	if offset > 0 && offset <= int64(len(b)) {
-		b = b[offset:]
+	if hasBootEvidence(since) {
+		return since
 	}
-	if strings.Contains(string(b), marker) {
-		return true
-	}
-	// Rotation during the boot window moves this launch's evidence into
-	// minion.log.1 (or further under repeated rotation). The current log
-	// is empty there by design, not because nothing happened.
+	var rot strings.Builder
 	for i := 1; i <= 3; i++ {
-		rot, rerr := os.ReadFile(fmt.Sprintf("%s.%d", config.LogPath, i))
-		if rerr != nil {
-			continue
-		}
-		if strings.Contains(string(rot), marker) {
-			return true
+		if rb, rerr := os.ReadFile(fmt.Sprintf("%s.%d", config.LogPath, i)); rerr == nil {
+			rot.Write(rb)
 		}
 	}
-	return false
+	combined := rot.String() + since
+	if hasBootEvidence(combined) {
+		return combined
+	}
+	return since
+}
+
+func hasBootEvidence(s string) bool {
+	return strings.Contains(s, "Starting master task engine") ||
+		strings.Contains(s, "Shutting down") ||
+		strings.Contains(s, "Another scheduler") ||
+		strings.Contains(s, "Scheduler coordination unavailable")
+}
+
+// classifyExitZero classifies a child that exited 0 without a matching
+// ack, using the daemon's own log lines IN ORDER: whichever marker the
+// child printed FIRST describes how its life began. "Starting master"
+// before anything else means it really did serve (an idle exit after
+// boot). Shutdown or coordination lines before any start were failures.
+func classifyExitZero(offset int64) bootOutcome {
+	ev := logEvidenceSince(offset)
+	start := strings.Index(ev, "Starting master task engine")
+	best := len(ev)
+	kind := ""
+	consider := func(ix int, k string) {
+		if ix >= 0 && ix < best {
+			best = ix
+			kind = k
+		}
+	}
+	consider(strings.Index(ev, "Shutting down"), "shut")
+	consider(strings.Index(ev, "Another scheduler"), "another")
+	consider(strings.Index(ev, "Scheduler coordination unavailable"), "coord")
+	if kind == "" {
+		// No marker at all: an orderly exit of a booted child (its
+		// lines may have been lost entirely). Silent success matches
+		// the historical idle-exit signature.
+		return bootOK
+	}
+	if start >= 0 && start < best {
+		return bootOK
+	}
+	if kind == "another" {
+		return bootAlreadyRunning
+	}
+	return bootFailed
 }
 
 // acquireSchedulerLockBounded polls TryLockScheduler until the deadline.
@@ -654,6 +739,29 @@ func runDaemon() {
 	// the ack record; direct invocations simply boot without one.
 	bootToken := os.Getenv("MINION_BOOT_TOKEN")
 
+	// Direct invocations reconcile HERE, under the scheduler lock,
+	// before claiming the directory: the pre-run hook ran before this
+	// process finished loading config, so a master that died in that
+	// window would otherwise have its stale flags resurrected by the
+	// daemon booted below. Spawned children skip it (their parent
+	// already reconciled inside the same lock).
+	if !daemonSpawnedThisProcess && !transitionThisProcess {
+		if unlock, ok, lockErr := config.TryLockScheduler(); lockErr == nil && ok {
+			if reStore, rerr := store.InitStore(config.DBPath); rerr == nil {
+				if reverted, rerr := reconcileStaleSchedules(reStore, config.VerifiedDeadState); rerr != nil {
+					reStore.Close()
+					unlock()
+					fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); refusing to start. Use `minion up` to re-schedule.\n", rerr)
+					os.Exit(1)
+				} else if reverted > 0 {
+					fmt.Fprintf(os.Stderr, "Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.\n", reverted)
+				}
+				reStore.Close()
+			}
+			unlock()
+		}
+	}
+
 	// One scheduler owns a state directory for its whole lifetime. The
 	// kernel releases this flock when the holder dies (even SIGKILL), so
 	// a lost or unreadable PID file can never allow a second master.
@@ -721,13 +829,16 @@ func runDaemon() {
 	// scheduler whose boot can never be confirmed is an invisible
 	// scheduler — refuse to serve rather than lie in either direction.
 	ackTmp := config.AckPath + ".tmp"
-	ackErr := os.WriteFile(ackTmp, []byte(ackRecord), 0600)
-	if ackErr == nil {
-		if ackErr = os.Rename(ackTmp, config.AckPath); ackErr != nil {
-			_ = os.Remove(ackTmp)
-		}
-	}
+	ackErr := publishAck(ackRecord)
 	if ackErr != nil {
+		if fi, terr := os.Stat(ackTmp); terr == nil && !fi.Mode().IsRegular() {
+			// The temp path itself is a FIFO or directory: no handshake
+			// can EVER be published from this state directory. A boot
+			// no parent can ever confirm is not a boot — refuse fast
+			// (exit 5, distinct from adoption/coordination failures).
+			fmt.Fprintf(os.Stderr, "Scheduler boot handshake cannot be published (%v); refusing to serve.\n", ackErr)
+			os.Exit(5)
+		}
 		// Serve on: a working scheduler is not made better by dying.
 		// The SPAWN PARENT cannot confirm this boot and will either
 		// fail the activation or terminate this child (it spawned it);

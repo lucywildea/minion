@@ -193,6 +193,14 @@ func (s *Store) GetActiveMinions() (map[string]bool, error) {
 	return active, nil
 }
 
+// ClearMinionStatus removes a minion's schedule row. Used as the repair
+// fallback when an inactive flag cannot be written: a missing row means
+// Down, so deletion reverts the schedule without pretending success.
+func (s *Store) ClearMinionStatus(minionFilename string) error {
+	_, err := s.db.Exec("DELETE FROM minion_status WHERE minion_filename = ?", minionFilename)
+	return err
+}
+
 func (s *Store) GetMinionStatus(minionFilename string) bool {
 	var isActive bool
 	err := s.db.QueryRow("SELECT is_active FROM minion_status WHERE minion_filename = ?", minionFilename).Scan(&isActive)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
@@ -43,6 +44,37 @@ Usage:
 			os.Exit(1)
 		}
 
+		// A proven owner with an empty fleet is draining through its
+		// idle exit. Wait for it to release the directory BEFORE taking
+		// the scheduler lock: the drain itself needs that lock to
+		// finish, so waiting while holding it would deadlock both. The
+		// flags written below belong to the scheduler that boots after.
+		if config.DaemonOwnerProven() {
+			emptyFleet := true
+			if active, aerr := dbStore.GetActiveMinions(); aerr == nil {
+				for _, isActive := range active {
+					if isActive {
+						emptyFleet = false
+						break
+					}
+				}
+			} else {
+				emptyFleet = false
+			}
+			if jobs, jerr := dbStore.GetActiveJobs(); jerr == nil && len(jobs) > 0 {
+				emptyFleet = false
+			}
+			if queued, qerr := dbStore.GetRunQueue(); qerr == nil && len(queued) > 0 {
+				emptyFleet = false
+			}
+			if emptyFleet {
+				deadline := time.Now().Add(6 * time.Second)
+				for config.DaemonOwnerProven() && time.Now().Before(deadline) {
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+		}
+
 		// Hold the scheduler lock from the first flag write through the
 		// daemon boot: a concurrent reconcile must not clear a flag that a
 		// just-booted daemon is about to legitimize. An UNOPENABLE lock is a
@@ -58,7 +90,10 @@ Usage:
 		// Re-reconcile INSIDE the lock: the daemon may have died between the
 		// pre-run hook and this lock acquisition, and the flag writes below
 		// must not resurrect schedules from before that death.
-		if reverted, _ := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); reverted > 0 {
+		if reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
+			fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); nothing was scheduled. Use `minion up` to re-schedule.\n", rerr)
+			os.Exit(1)
+		} else if reverted > 0 {
 			fmt.Fprintln(os.Stderr,
 				fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
 		}
@@ -99,12 +134,13 @@ Usage:
 			if queued, qerr := dbStore.GetRunQueue(); qerr == nil && len(queued) > 0 {
 				busyFleet = true
 			}
-			if !busyFleet {
-				fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Another scheduler is already running for this state directory."))
-				os.Exit(1)
-			}
-			// else: fall through — flags are written and the running
-			// master adopts them on its next tick.
+			// Fall through either way: with work in the fleet the
+			// running master adopts the flags next tick, and an owner
+			// that appeared AFTER the pre-lock drain-wait is a fresh
+			// scheduler that will adopt them just the same (our flag
+			// writes happen under the scheduler lock, ahead of its
+			// emptiness re-check).
+			_ = busyFleet
 		}
 
 		var touched []struct {
@@ -168,6 +204,13 @@ Usage:
 				// anything, so honest-Down beats restoring a possibly
 				// stale Up that no later reconcile could verify anyway.
 				for _, t := range touched {
+					if config.DaemonLockOwned() {
+						// A live scheduler surfaced while our activation
+						// was failing; it legitimately owns the flags
+						// now, and reverting them would kill its work.
+						fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup, but a running scheduler now owns this state directory; %s stays scheduled.", t.display)))
+						continue
+					}
 					_ = dbStore.SetMinionStatus(t.name, false)
 					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup; %s was not scheduled. Use `minion up` to re-enable.", t.display)))
 				}

@@ -85,10 +85,21 @@ func TestProbeDaemonStateClassifiesFromPIDFile(t *testing.T) {
 	}
 }
 
+// requireProcfs skips tests whose mechanism depends on a readable
+// /proc: on platforms without it the product correctly falls back to
+// signal-based liveness, where boot-time expectations do not apply.
+func requireProcfs(t *testing.T) {
+	t.Helper()
+	if _, _, st := procBootTime(os.Getpid()); st != procOK {
+		t.Skip("procfs unavailable on this platform")
+	}
+}
+
 func TestProbeDaemonStateForeignAndOwnedProcesses(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("boot-time ownership is linux-only")
 	}
+	requireProcfs(t)
 
 	dir := t.TempDir()
 	setTestPIDPath(t, filepath.Join(dir, "minion.pid"))
@@ -122,6 +133,7 @@ func TestProbeDaemonStateZombieIsDead(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("zombie detection is linux-only")
 	}
+	requireProcfs(t)
 
 	dir := t.TempDir()
 	setTestPIDPath(t, filepath.Join(dir, "minion.pid"))

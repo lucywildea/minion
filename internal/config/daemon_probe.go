@@ -180,17 +180,30 @@ func ProbeDaemonState() DaemonProbe {
 // file: Alive (present, not zombie), ConfirmedDead (gone/zombie), or
 // Unsupported when the platform has no usable per-process probe.
 func ProbeProcessPID(pid int) DaemonProbe {
+	grade, _ := ProbeProcessPIDGrade(pid)
+	return grade
+}
+
+// ProbeProcessPIDGrade classifies one process and reports whether the
+// answer is DEFINITIVE: true when it came from a procfs-style table that
+// sees zombies and never answers "alive" for a corpse; false when it
+// came from a bare liveness signal, which answers success for an
+// unreaped zombie and for processes we may not signal. A caller deciding
+// "is this process SERVING" must never trust a non-definitive Alive on
+// its own — it must corroborate with ownership evidence (the lifetime
+// lock) that the holder still holds.
+func ProbeProcessPIDGrade(pid int) (grade DaemonProbe, definitive bool) {
 	state, _, status := procBootTime(pid)
 	switch status {
 	case procGone:
-		return DaemonProbeConfirmedDead
+		return DaemonProbeConfirmedDead, true
 	case procReadError:
-		return probePIDSignal(pid)
+		return probePIDSignal(pid), false
 	}
 	if state == 'Z' {
-		return DaemonProbeConfirmedDead
+		return DaemonProbeConfirmedDead, true
 	}
-	return DaemonProbeAlive
+	return DaemonProbeAlive, true
 }
 
 // probePIDSignal classifies a pid without procfs: signal 0 answers
@@ -304,7 +317,53 @@ func DaemonOwnerProven() bool {
 	if daemonDoneAck() {
 		return false
 	}
-	return DaemonLockOwned() || ProbeDaemonState() == DaemonProbeAlive
+	if DaemonLockOwned() {
+		return true
+	}
+	// The probe says Alive — but a bare liveness signal answers success
+	// for an UNREAPED ZOMBIE (round-10 review finding). Ownership is
+	// only proven when the recorded pid's answer is definitive (a
+	// procfs-backed read that sees zombies and verifies the recorded
+	// boot time): a signal-only platform's Alive proves nothing without
+	// the lifetime lock.
+	if ProbeDaemonState() != DaemonProbeAlive {
+		return false
+	}
+	raw, err := os.ReadFile(PIDPath)
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return false
+	}
+	pid, perr := strconv.Atoi(fields[0])
+	if perr != nil || pid <= 0 {
+		return false
+	}
+	grade, definitive := ProbeProcessPIDGrade(pid)
+	return grade == DaemonProbeAlive && definitive
+}
+
+// DaemonShutdownIntent reports that the recorded daemon has DECLARED its
+// death: its acknowledgment file carries this generation's pid with the
+// shutting-down state written at SIGTERM entry. A signal-pending sample
+// can miss a signal the runtime already consumed; this marker persists
+// until the process exits, closing that window for every adopter.
+func DaemonShutdownIntent() bool {
+	pid, fields, _, ok := ackRecord()
+	if !ok || len(fields) == 0 || fields[len(fields)-1] != "shutting-down" {
+		return false
+	}
+	return ackDescribesCurrentRecord(pid)
+}
+
+// DaemonDying reports that the recorded daemon is on its way out: a
+// SIGTERM is pending (not yet handled) or its shutdown intent is on
+// record. No writer may queue work onto, adopt, or hand flags to such a
+// process — it will never tick again.
+func DaemonDying() bool {
+	return DaemonTerminationPending() || DaemonShutdownIntent()
 }
 
 // DaemonVerifiedDead reports that no lock is held and the recorded process
@@ -321,23 +380,33 @@ func DaemonVerifiedDead() bool {
 // dead. Everything weaker — including a probe that says dead while a live
 // process still holds the lock, or an unreadable record — is Uncertain.
 func VerifiedDeadState() DaemonProbe {
-	// Snapshot lock-file EXISTENCE before any lock probe runs: probing
-	// opens the lock path with O_CREATE, and a probe-created file must
-	// never become evidence about a daemon that may never have existed.
-	lockExisted := lockFileEvidence()
+	// NOTE: no lock-file evidence here. Probing opens the lock path with
+	// O_CREATE, so "the file exists" can be manufactured by our OWN probe
+	// on a previous run — the next reconcile would then read that file as
+	// proof a daemon once existed and erase a live legacy schedule. Only
+	// a boot ack (written by a daemon, never by a probe) or a record that
+	// names a provably dead process authorizes repair.
 	if DaemonLockHeld() {
 		return DaemonProbeUncertain
 	}
 	switch ProbeDaemonState() {
 	case DaemonProbeConfirmedDead:
 		return DaemonProbeConfirmedDead
+	case DaemonProbeUnsupported:
+		// Platforms without a per-process probe: the lifetime lock path
+		// there is only ever STAT-ed, never created by a probe, so its
+		// existence is genuine evidence that a master once claimed this
+		// directory and is gone.
+		if !PIDFilePresent() && lockFileExists() {
+			return DaemonProbeConfirmedDead
+		}
 	case DaemonProbeUncertain:
 		// An absent PID file is ambiguous: an older-version daemon
 		// holds no lifetime lock and writes no ack, so it can be
 		// serving invisibly right now. Only a state dir that carries
 		// OUR boot handshake proves our daemon existed and is gone —
 		// legacy dirs stay Uncertain and are never repaired blindly.
-		if !PIDFilePresent() && (bootAckPresent() || (!AckPresent() && lockExisted)) {
+		if !PIDFilePresent() && bootAckPresent() {
 			// Only evidence about the PRESENT generation authorizes
 			// repair: a boot ack naming it, or the lifetime lock file
 			// our daemon creates when no ack contradicts it. A
@@ -348,6 +417,14 @@ func VerifiedDeadState() DaemonProbe {
 		}
 	}
 	return DaemonProbeUncertain
+}
+
+// lockFileExists reports the lifetime lock path exists WITHOUT opening
+// it: opening probes create the file on unix, and a probe-created file
+// must never become evidence. Only stat-only platforms consult this.
+func lockFileExists() bool {
+	_, err := os.Stat(DaemonLockPath)
+	return err == nil
 }
 
 // daemonLockHandle anchors the master's lifetime lock on platforms with a

@@ -3,6 +3,8 @@
 package config
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"syscall"
 )
@@ -63,20 +65,45 @@ func TryLockScheduler() (unlock func(), acquired bool, err error) {
 // (which owns the *os.File) is retained in a package variable for the
 // daemon's entire process lifetime, so the runtime's file finalizer can
 // never close the descriptor and silently drop the flock while the master
-// DaemonLockOwned reports the DEFINITE grade of "held": the lock was
-// opened and its probe answered "no" (a live holder, or our own process
-// holding it). An unopenable lock path is uncertainty, not ownership:
+// is still running.
+//
+// probeLockFree observes the lock file WITHOUT creating it. Round-10
+// review finding: the old probes opened with O_CREATE, so a plain read
+// manufactured the very artifact a later read treated as proof that a
+// daemon had once claimed the directory — enough to dismantle a live
+// legacy daemon's schedule. A flock can only be held through an open
+// file description, so an absent file is genuinely free; an unopenable
+// file (directory, permission wall) is uncertainty, which callers must
+// treat as held, never as free.
+func probeLockFree(path string) (free, uncertain bool) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return true, false
+		}
+		return false, true
+	}
+	defer func() { _ = f.Close() }()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return true, false
+	}
+	if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+		return false, false
+	}
+	return false, true
+}
+
+// DaemonLockOwned reports the DEFINITE grade of "held": the lock probe
+// answered "no". An unopenable lock path is uncertainty, not ownership:
 // boot paths answer that uncertainty with their own refusal.
 func DaemonLockOwned() bool {
-	unlock, acquired, err := lockPathImpl(DaemonLockPath, false)
-	if err != nil {
+	free, uncertain := probeLockFree(DaemonLockPath)
+	if uncertain {
 		return false
 	}
-	if acquired {
-		unlock()
-		return false
-	}
-	return true
+	return !free
 }
 
 // DaemonOwnerProven and DaemonVerifiedDead live in daemon_probe.go so every
@@ -107,18 +134,15 @@ func ReleaseDaemonLock() bool {
 // so this answers "is a scheduler alive" even when the PID file is
 // missing, unreadable, or stale.
 func DaemonLockHeld() bool {
-	unlock, acquired, err := lockPathImpl(DaemonLockPath, false)
-	if err != nil {
+	free, uncertain := probeLockFree(DaemonLockPath)
+	if uncertain {
 		// The path exists but cannot be opened/probed (a directory, a
 		// permission wall). That is uncertainty about ownership, never
 		// evidence of freedom: a live holder may still exist. Count it
 		// as held so no consumer mistakes unknown for free.
 		return true
 	}
-	if unlock != nil {
-		unlock() // release our probe hold; the free/hold verdict stands
-	}
-	return !acquired
+	return !free
 }
 
 // LockSchedulerFile takes the blocking exclusive scheduler lock and

@@ -56,6 +56,18 @@ If key=value assignments are provided, it runs an ephemeral minion synchronously
 			return nil
 		}
 
+		// A dying owner (SIGTERM pending or shutdown declared) still
+		// answers the PID gate as "running" for its last moments; waiting
+		// here — before the gate — keeps it from being reported to a
+		// toggle as an adoption. The lifetime lock is released exactly
+		// at process exit.
+		if config.DaemonDying() {
+			deadline := time.Now().Add(5 * time.Second)
+			for config.DaemonLockHeld() && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+
 		checkPIDLock()
 
 		if detached {
@@ -212,6 +224,16 @@ func checkPIDLock() {
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render("Another scheduler is already running for this state directory."))
 		os.Exit(3)
 	}
+	// A record that exists but is NOT provably dead means a serving
+	// process may own this directory in a way we cannot check (garbage
+	// record, or a live legacy daemon that holds no lifetime lock, or —
+	// on signal-only platforms — an unreaped zombie its probe calls
+	// alive). Booting now risks a second master with no coordination:
+	// refuse honestly instead.
+	if config.PIDFilePresent() && config.ProbeDaemonState() != config.DaemonProbeConfirmedDead {
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("The scheduler PID record is present but unverifiable; refusing to start (a second master could result). Remove the stale record manually if you are certain no scheduler is running."))
+		os.Exit(4)
+	}
 }
 
 func isDaemonRunning() bool {
@@ -258,6 +280,12 @@ const (
 // milliseconds under load.
 var lastSpawnedChildPID int
 
+// lastSpawnFenceTransferred records whether the most recent detached boot
+// actually handed the scheduler fence to a child. On a Start failure the
+// fence never left this process: rollback must NOT try to re-acquire it
+// (same process, same flock — a second acquisition would deadlock).
+var lastSpawnFenceTransferred bool
+
 // LastSpawnedChildPID reports the pid captured from the most recent
 // detached boot attempt in this process.
 func LastSpawnedChildPID() int {
@@ -271,6 +299,7 @@ func LastSpawnedChildPID() int {
 const fenceFDEnv = "MINION_FENCE_FD"
 
 func runDetached(fence *os.File) bootOutcome {
+	lastSpawnFenceTransferred = false
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Printf("Failed to get executable path: %v\n", err)
@@ -310,6 +339,7 @@ func runDetached(fence *os.File) bootOutcome {
 	if fence != nil {
 		// The child's duplicate now owns the fence: hand off here.
 		_ = fence.Close()
+		lastSpawnFenceTransferred = true
 	}
 
 	// Watch the child directly: a child that dies of a crash or nonzero
@@ -421,10 +451,11 @@ func runDetached(fence *os.File) bootOutcome {
 			// the file can be rewritten (foreign-pid case) after our
 			// child is dead, and a foreign record would otherwise
 			// classify Alive and fake a boot.
-			switch config.ProbeProcessPID(childPid) {
-			case config.DaemonProbeAlive:
+			grade, definitive := config.ProbeProcessPIDGrade(childPid)
+			switch {
+			case grade == config.DaemonProbeAlive && definitive:
 				return bootOK
-			case config.DaemonProbeConfirmedDead:
+			case grade == config.DaemonProbeConfirmedDead:
 				// Acked and now provably dead: the child initialized,
 				// then died before serving (crash or SIGTERM). Reap it
 				// first — the rollback must never race a teardown that
@@ -434,12 +465,39 @@ func runDetached(fence *os.File) bootOutcome {
 				case <-time.After(2 * time.Second):
 				}
 				return bootFailed
-			case config.DaemonProbeUnsupported:
-				// The platform cannot classify liveness (Windows): the
-				// ack names our child, which only happens after its
-				// store initialized. Same visibility as upstream there.
-				if config.PIDFilePresent() {
+			default:
+				// Non-definitive liveness (a bare signal 0 answers
+				// "alive" for an unreaped zombie) or no per-process
+				// probe at all (Windows): the lifetime lock is the only
+				// ownership evidence — a dead holder released it at the
+				// kernel's hand (flock) or the kernel destroyed the
+				// mutex. Ack + still-held lock = the child is serving.
+				if config.DaemonLockHeld() {
 					return bootOK
+				}
+				// Lock gone: either the child died, or it is in the
+				// one legitimate window where the lock is released
+				// before the process exits — the normal idle-exit tail
+				// (release → write done → exit). Give that tail a beat
+				// and let exit evidence decide; anything else is an
+				// honest failed boot, never a phantom Up.
+				graceDeadline := time.Now().Add(900 * time.Millisecond)
+				for {
+					if o, d := ackOwned(); o && d && !config.PIDFilePresent() {
+						return bootOK
+					}
+					select {
+					case code := <-childExit:
+						if o, d := ackOwned(); o && d && !config.PIDFilePresent() {
+							return bootOK
+						}
+						return classifyChildExit(code, true, logStart)
+					default:
+					}
+					if time.Now().After(graceDeadline) {
+						return bootFailed
+					}
+					time.Sleep(50 * time.Millisecond)
 				}
 			}
 		}
@@ -764,7 +822,73 @@ func queueMinionRun(filename string) {
 	displayName = strings.TrimSuffix(displayName, ".yml")
 	fmt.Printf("%s\n", successStyle.Render(fmt.Sprintf("Running %s...", displayName)))
 
+	// A SIGTERM pending on the recorded daemon means it is dying but has
+	// not acted yet. The queue insert above is what must survive: if the
+	// daemon's last tick drains it, fine; if it exits first, the boot
+	// below starts a fresh scheduler for it. Waiting ONLY here — after
+	// the work is recorded — never loses the run and never adopts a
+	// corpse. The wait targets the LIFETIME LOCK, which is released at
+	// process exit; a proven-owner predicate goes false only then too,
+	// but a dying daemon in its shutdown window still answers "running"
+	// to a name lookup — the lock is the signal that the door is shut.
+	// The queue insert is durable; the ONLY proof a running scheduler
+	// will actually serve it is a CLAIM (rows are deleted from run_queue
+	// when claimed). A daemon in its shutdown window still answers
+	// "running" — its SIGTERM may already be consumed and it will never
+	// tick again. So give any present scheduler a short claim window;
+	// then, if the job is still unclaimed and no scheduler runs, boot
+	// one for it. If a healthy scheduler is merely slow, a boot here
+	// collides on the daemon lifetime lock and stands down harmlessly.
+	// The insert above is durable and the transition it guarded is done:
+	// release the scheduler fence BEFORE waiting on any scheduler. A
+	// daemon advancing toward the claim takes the same fence at tick
+	// entry; holding it through the wait fences the very claimant we
+	// are waiting for (a 5s mutual stall, after which the item is
+	// stranded exactly as before).
+	if fence != nil {
+		_ = fence.Close()
+		fence = nil
+	}
+
+	if isDaemonRunning() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+			if q, qerr := dbStore.GetRunQueue(); qerr == nil {
+				claimed := true
+				for _, f := range q {
+					if f == m.Filename {
+						claimed = false
+						break
+					}
+				}
+				if claimed {
+					return
+				}
+			}
+			if !isDaemonRunning() {
+				break
+			}
+		}
+	}
+
 	if !isDaemonRunning() {
+		// Re-acquire the fence for the boot transition only.
+		fence2, ok2, err2 := acquireSchedulerFenceBounded(5 * time.Second)
+		if err2 != nil || !ok2 {
+			fmt.Fprintln(os.Stderr, "Warning: scheduler lock busy; the queued run stays queued for the next scheduler.")
+			return
+		}
+		fence = fence2
+		// The owner may have died AFTER the first in-fence reconcile —
+		// while this process was stalled on output or waiting in the
+		// claim window. A fresh boot loads every Up flag it finds; any
+		// stale row must be flipped Down under THIS fence first, so the
+		// new master registers only the intent this invocation carries.
+		if _, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
+			fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); refusing to boot. Use `minion up` to re-schedule.\n", rerr)
+			return
+		}
 		switch runDetached(fence) {
 		case bootOK:
 			// start confirmed
@@ -912,10 +1036,20 @@ func runDaemon() {
 			fmt.Fprintf(os.Stderr, "Scheduler boot handshake cannot be published (%v); refusing to serve.\n", ackErr)
 			os.Exit(5)
 		}
-		// Serve on: a working scheduler is not made better by dying.
-		// The SPAWN PARENT cannot confirm this boot and will either
-		// fail the activation or terminate this child (it spawned it);
-		// a direct invocation simply runs without a handshake.
+		if daemonSpawnedThisProcess {
+			// A SPAWNED child that cannot publish its handshake must
+			// not serve: its launcher cannot confirm the boot, will
+			// treat it as failed and kill it — and until then it is an
+			// adoptable owner any concurrent `up` may trust, only to
+			// watch it die. Refuse to serve at all (exit 5, the
+			// distinct unpublishable-handshake code). The leading
+			// phrase is the operator-visible marker for a boot whose
+			// handshake could not be recorded.
+			fmt.Fprintf(os.Stderr, "Warning: failed to publish boot ack: %v; refusing to serve.\n", ackErr)
+			os.Exit(5)
+		}
+		// Direct invocation: a working scheduler is not made better by
+		// dying; it simply runs without a handshake.
 		fmt.Fprintf(os.Stderr, "Warning: failed to publish boot ack: %v\n", ackErr)
 	}
 
@@ -982,8 +1116,30 @@ func runDaemon() {
 				emptyTicks = 0
 			}
 		case <-sigChan:
+			// Declare the death on record BEFORE draining: from this
+			// instant the scheduler must never be adopted, queued onto
+			// or handed new flags, even though it still answers probes
+			// until the process actually exits. The marker shares this
+			// generation's pid + boot token so only THIS daemon's death
+			// is declared.
+			if verr := publishAck(pidRecord + " " + bootToken + " shutting-down"); verr != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not record shutdown state: %v\n", verr)
+			}
 			fmt.Println()
 			fmt.Printf("%s %s\n", lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(time.Now().Format("2006-01-02 15:04:05")), lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Shutting down... waiting for running tasks to finish"))
+			// The line above is a promise: actually keep it. A queued
+			// run claimed in the last tick is in flight as a goroutine;
+			// exiting under it silently loses work an operator asked
+			// for. Wait (bounded) for those registrations to clear.
+			drainDeadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(drainDeadline) {
+				active := 0
+				activeCancels.Range(func(k, v any) bool { active++; return true })
+				if active == 0 {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
 			// A spawned child stopped by a signal did NOT idle out: its
 			// exit must never be classified as a clean empty-fleet
 			// completion. "Starting" followed by "Shutting down" in the
@@ -1056,8 +1212,17 @@ func processRunQueue(ctx context.Context, dbStore *store.Store, activeCancels *s
 		m, err := config.LoadMinion(filename)
 		if err == nil {
 			logMessage("INFO", m.Name, "Triggering immediate manual execution from queue.")
-			// Execute in background routine so we don't block the 1s loop
-			go executeMinion(ctx, dbStore, m, "manual", activeCancels)
+			// Execute in background routine so we don't block the 1s
+			// loop. Pre-register a claim marker SYNCHRONOUSLY: a SIGTERM
+			// landing between the dequeue above and the job's own
+			// registration would otherwise find no in-flight work and
+			// exit under a claimed-but-unstarted run.
+			claimKey := m.Filename + "#claim"
+			activeCancels.Store(claimKey, func() {})
+			go func(name string, mm *config.MinionConfig) {
+				defer activeCancels.Delete(claimKey)
+				executeMinion(ctx, dbStore, mm, "manual", activeCancels)
+			}(m.Filename, m)
 			spawned = true
 		}
 		_ = dbStore.DequeueRun(filename)

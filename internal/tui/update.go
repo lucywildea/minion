@@ -48,7 +48,14 @@ func (m *model) reconcileBeforeTransition() bool {
 	if config.VerifiedDeadState() != config.DaemonProbeConfirmedDead {
 		return true
 	}
-	_ = m.db.ClearActiveJobs()
+	// Orphan cleanup must be CHECKED, not assumed: an undeletable
+	// active_jobs row (a rejected DELETE) leaves the screen showing
+	// "Running" for a job no daemon will ever finish — a repair failure
+	// that must abort the toggle, not silently accompany a fresh boot.
+	if err := m.db.ClearActiveJobs(); err != nil {
+		m.userNotice(fmt.Sprintf("Scheduler repair failed: orphaned running jobs could not be cleared (%v); nothing was started.", err))
+		return false
+	}
 	active, err := m.db.GetActiveMinions()
 	if err != nil {
 		m.userNotice("Scheduler repair failed: could not read schedule state; nothing was started.")
@@ -133,9 +140,32 @@ func exitCodeOf(err error) int {
 // spawned `run -d` carries explicit outcome semantics (0 = boot, 3 =
 // adopted by a proven owner, anything else = failure).
 func (m *model) tuiEnsureScheduler() bool {
-	if config.DaemonOwnerProven() {
+	if config.DaemonOwnerProven() && !config.DaemonDying() {
 		m.daemonRunning = true
 		return true
+	}
+	// A declared shutdown means the master will never tick again: booting
+	// beside it (the transition child would adopt it and exit 3) strands
+	// the flag this toggle just wrote. Wait out the drain, bounded.
+	if config.DaemonDying() {
+		deadline := time.Now().Add(45 * time.Second)
+		for config.DaemonLockHeld() && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if config.DaemonLockHeld() {
+			m.userNotice("The scheduler is shutting down but has not exited; the toggle was declined. Retry once it exits.")
+			m.daemonRunning = false
+			return false
+		}
+	}
+	// An existing but UNVERIFIABLE pid record (garbage, a legacy daemon
+	// that holds no lifetime lock) cannot be checked — and booting beside
+	// it creates a second master with no coordination. Refuse, with the
+	// operator instruction to clear it deliberately.
+	if config.PIDFilePresent() && config.ProbeDaemonState() != config.DaemonProbeConfirmedDead && !config.DaemonOwnerProven() {
+		m.userNotice("The scheduler PID record is present but unverifiable; refusing to start a second scheduler. Remove the stale record if you are certain no scheduler is running.")
+		m.daemonRunning = false
+		return false
 	}
 	c := exec.Command(os.Args[0], "run", "-d")
 	c.Env = append(os.Environ(), "MINION_TRANSITION=1")
@@ -175,9 +205,12 @@ func (m *model) tuiToggle(filename string) {
 		if newState {
 			m.upCount++
 			if !m.tuiEnsureScheduler() {
-				_ = m.db.SetMinionStatus(filename, currentState)
 				m.upCount--
-				m.userNotice("Toggle reverted: the scheduler did not start.")
+				if rerr := m.db.SetMinionStatus(filename, currentState); rerr != nil {
+					m.userNotice(fmt.Sprintf("Toggle failed AND the rollback could not record the previous state (%v); this schedule may still show Up — run `minion list` to repair.", rerr))
+				} else {
+					m.userNotice("Toggle reverted: the scheduler did not start.")
+				}
 			}
 		} else {
 			m.upCount--

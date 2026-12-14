@@ -75,15 +75,22 @@ func TestVerifiedDeadStateGenerationRules(t *testing.T) {
 		t.Fatalf("historical done ack must not authorize repair, got %v", got)
 	}
 
-	// Lock file only (our daemon claimed this dir), nothing else: repair.
+	// Lock file only (nothing else): on stat-only platforms (probe
+	// Unsupported) the lock path is never created by a probe, so it is
+	// genuine evidence -> repair. On probe-capable unix an opened probe
+	// can create it, so it must stay Uncertain.
 	if err := os.WriteFile(DaemonLockPath, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(AckPath); err != nil {
 		t.Fatal(err)
 	}
-	if got := VerifiedDeadState(); got != DaemonProbeConfirmedDead {
-		t.Fatalf("lock-file evidence should authorize repair, got %v", got)
+	want := DaemonProbeUncertain
+	if ProbeDaemonState() == DaemonProbeUnsupported {
+		want = DaemonProbeConfirmedDead
+	}
+	if got := VerifiedDeadState(); got != want {
+		t.Fatalf("lock-file-only evidence: want %v, got %v", want, got)
 	}
 
 	// Legacy dir: nothing of ours at all -> Uncertain, never repaired.
@@ -107,5 +114,47 @@ func TestDoneAckDoesNotVetoLiveLegacyOwner(t *testing.T) {
 	}
 	if daemonDoneAck() {
 		t.Fatalf("historical done ack must not veto ownership of a different generation")
+	}
+}
+
+// Observation must not manufacture its own evidence: repeated ownership
+// probes on a bare state directory must not create the lifetime lock
+// file. Round-10 review finding: the first plain `list` used to create
+// daemon.lock via the probe; a second read then treated that artifact as
+// proof a daemon had owned the directory and flipped a LIVE legacy
+// daemon's schedule Down underneath it.
+func TestProbesDoNotCreateLockArtifact(t *testing.T) {
+	dir := withStateDir(t)
+	for i := 0; i < 3; i++ {
+		if DaemonLockHeld() {
+			t.Fatalf("bare dir cannot be held (read %d)", i)
+		}
+		if DaemonLockOwned() {
+			t.Fatalf("bare dir cannot be owned (read %d)", i)
+		}
+		if got := VerifiedDeadState(); got == DaemonProbeConfirmedDead {
+			t.Fatalf("bare dir must never be repairable (read %d), got %v", i, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "daemon.lock")); !os.IsNotExist(err) {
+		t.Fatalf("probes created daemon.lock: stat err=%v", err)
+	}
+}
+
+// A procfs-backed liveness answer is DEFINITIVE; a signal-only answer is
+// not — kill 0 answers success for an unreaped zombie. Readiness decisions
+// must corroborate a non-definitive Alive with the lifetime lock, or a
+// SIGKILLed child reports a phantom Up (round-10 review finding: "signal 0
+// can accept an unreaped zombie").
+func TestProbeProcessPIDGradeReportsDefinitive(t *testing.T) {
+	if _, _, status := procBootTime(os.Getpid()); status != procOK {
+		t.Skip("procfs unusable in this environment (overlay builds): definitive-grade semantics cannot be observed")
+	}
+	// With a readable proc table, a liveness answer is DEFINITIVE (it sees
+	// zombies). Only signal-only answers — env without procfs, or the
+	// Windows mutex-free probe — are non-definitive and must be
+	// corroborated with the lifetime lock by readiness decisions.
+	if g, def := ProbeProcessPIDGrade(os.Getpid()); g != DaemonProbeAlive || !def {
+		t.Fatalf("self probe: got grade=%v definitive=%v, want Alive,true", g, def)
 	}
 }

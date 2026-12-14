@@ -60,7 +60,11 @@ func reconcileStaleSchedules(dbStore *store.Store, probe func() config.DaemonPro
 	// Nothing can be running while the scheduler is dead. A mid-run crash
 	// leaves an active_jobs row that `list` would otherwise prefer for its
 	// Running display forever — including one-shot jobs with no schedule.
-	_ = dbStore.ClearActiveJobs()
+	// A cleanup that cannot be recorded must fail the repair: `list`
+	// showing "Running" for a job that cannot exist is a lie.
+	if err := dbStore.ClearActiveJobs(); err != nil {
+		return 0, fmt.Errorf("could not clear orphaned job records: %w", err)
+	}
 
 	reverted := 0
 	if active, err := dbStore.GetActiveMinions(); err == nil {
@@ -115,7 +119,11 @@ func runReconcile() {
 	// VerifiedDeadState, not the raw probe: a live process holding the
 	// lifetime lock makes the state Uncertain even when a tampered PID
 	// file misclassifies, and Uncertain never authorizes repair.
-	reverted, _ := reconcileStaleSchedules(dbStore, config.VerifiedDeadState)
+	reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState)
+	if rerr != nil {
+		fmt.Fprintf(os.Stderr, "Scheduler state repair failed: %v\n", rerr)
+		os.Exit(1)
+	}
 	if reverted > 0 {
 		// Notice goes to stderr: inline runs stream canonical YAML results
 		// on stdout, and this must never become a phantom document.

@@ -103,6 +103,51 @@ Usage:
 				fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
 		}
 
+		// A scheduler.ack path that is not a regular file (directory,
+		// FIFO) can never carry a boot handshake. A daemon already
+		// mid-boot against such a path is doomed to fail; adopting it —
+		// or scheduling beside it — strands every flag written here.
+		// Refuse before touching any flag.
+		if fi, aerr := os.Stat(config.AckPath); aerr == nil && !fi.Mode().IsRegular() && config.DaemonOwnerProven() {
+			fmt.Fprintln(os.Stderr, "Warning: the scheduler boot handshake path is corrupt (not a regular file); refusing to schedule. Remove it if no scheduler is running.")
+			os.Exit(1)
+		}
+
+		// An existing but UNVERIFIABLE pid record means a process may own
+		// this directory in a way we cannot check (e.g. a legacy daemon
+		// whose record was overwritten with garbage). Booting now would
+		// risk two masters with no coordination between them: refuse and
+		// leave the state exactly as found.
+		if config.PIDFilePresent() && config.ProbeDaemonState() != config.DaemonProbeConfirmedDead && !config.DaemonOwnerProven() {
+			fmt.Fprintln(os.Stderr, "Warning: the scheduler PID record is present but unverifiable; refusing to start (a second master could result). Remove the stale record manually if you are certain no scheduler is running.")
+			os.Exit(1)
+		}
+
+		// A daemon with a SIGTERM already pending but no handler run yet
+		// is dying; adopting it (or booting alongside it) strands whatever
+		// lands in between. Wait for the pending exit to land.
+		if config.DaemonDying() {
+			deadline := time.Now().Add(3 * time.Second)
+			for config.DaemonLockHeld() && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+			if config.DaemonLockHeld() && config.DaemonDying() {
+				// Still inside its shutdown drain (an active job, say).
+				// A dying master never ticks again: flags written for it
+				// to adopt — or a boot beside it — are stranded. Give the
+				// DECLARED shutdown a longer, still-bounded window and
+				// only then decide against the truth that follows it.
+				drainDeadline := time.Now().Add(45 * time.Second)
+				for config.DaemonLockHeld() && time.Now().Before(drainDeadline) {
+					time.Sleep(100 * time.Millisecond)
+				}
+				if config.DaemonLockHeld() {
+					fmt.Fprintln(os.Stderr, "Warning: the scheduler is shutting down but has not exited; nothing was scheduled. Retry once it exits.")
+					os.Exit(1)
+				}
+			}
+		}
+
 		// Preflight the daemon log before touching any flags: a parent that
 		// cannot open the log would otherwise exit after the flag writes and
 		// leave freshly written Up flags behind with no daemon to run them.
@@ -111,6 +156,20 @@ Usage:
 			os.Exit(1)
 		} else {
 			f.Close()
+		}
+
+		// Re-reconcile AGAIN after the log preflight: the preflight can
+		// stall (FIFO, slow disk), and the owner can die while we stand
+		// here still holding the fence. Writing flags now would let the
+		// fresh boot below resurrect every schedule that was Up under
+		// the dead owner — flip those to Down first, so only the flags
+		// this invocation explicitly writes survive the boot.
+		if reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
+			fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); nothing was scheduled. Use `minion up` to re-schedule.\n", rerr)
+			os.Exit(1)
+		} else if reverted > 0 {
+			fmt.Fprintln(os.Stderr,
+				fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
 		}
 
 		// A proven live scheduler already owns this state directory:
@@ -192,6 +251,25 @@ Usage:
 		}
 
 		if !config.DaemonOwnerProven() {
+			// The owner we saw a moment ago may have died while the flag
+			// write (or its database lock) was pending. A fresh boot
+			// re-reads EVERY Up row, so that dead generation's schedules
+			// would resurrect beside our explicit activation. Re-
+			// reconcile under the fence — clearing the dead generation's
+			// state — and re-assert only the intent this invocation
+			// carries, then spawn.
+			if reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
+				fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); nothing was scheduled. Use `minion up` to re-schedule.\n", rerr)
+				os.Exit(1)
+			} else if reverted > 0 {
+				fmt.Fprintln(os.Stderr,
+					fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
+				for _, t := range touched {
+					if err := dbStore.SetMinionStatus(t.name, true); err != nil {
+						fmt.Printf("Error starting %s: %v\n", t.name, err)
+					}
+				}
+			}
 			outcome := runDetached(fence)
 			if outcome == bootAlreadyRunning {
 				// A live master surfaced between the readiness check and
@@ -211,8 +289,10 @@ Usage:
 				// Serialize the rollback: the child's fence descriptor
 				// died with it, and a racing writer must not interleave
 				// between the successor check and these flag writes.
-				if rf, rerr := config.LockSchedulerFile(); rerr == nil && rf != nil {
-					defer func() { _ = rf.Close() }()
+				if lastSpawnFenceTransferred {
+					if rf, rerr := config.LockSchedulerFile(); rerr == nil && rf != nil {
+						defer func() { _ = rf.Close() }()
+					}
 				}
 				rollbackFailed := false
 				for _, t := range touched {

@@ -120,3 +120,38 @@ func DaemonLockHeld() bool {
 	}
 	return !acquired
 }
+
+// LockSchedulerFile takes the blocking exclusive scheduler lock and
+// returns the locked file handle itself. The lock is held by the open
+// file description, not the process: handing the same description to a
+// spawned child (ExtraFiles duplicates it) and closing only the parent's
+// duplicate transfers ownership WITHOUT an instant in which no process
+// holds the fence. The child closes its duplicate at its readiness point.
+func LockSchedulerFile() (*os.File, error) {
+	f, err := os.OpenFile(SchedLockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// TryLockSchedulerFile is the non-blocking variant: (nil, false, nil)
+// means another process holds the fence right now.
+func TryLockSchedulerFile() (*os.File, bool, error) {
+	f, err := os.OpenFile(SchedLockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return f, true, nil
+}

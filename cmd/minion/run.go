@@ -63,21 +63,22 @@ If key=value assignments are provided, it runs an ephemeral minion synchronously
 			// that already reconciled and still HOLDS the scheduler
 			// lock: that lock is the coordination, and fencing here
 			// would deadlock against the parent waiting on our exit.
-			var unfence func()
+			var unfence *os.File
 			if !transitionThisProcess {
 				// Fence the boot under the scheduler lock and reconcile
 				// inside it: a master that died since the pre-run hook
 				// must not have its stale flags resurrected by the
-				// daemon we are about to start.
-				unlock, ok, lockErr := acquireSchedulerLockBounded(5 * time.Second)
+				// daemon we are about to start. The fence is handed to
+				// the child at spawn and released at its readiness.
+				fence, ok, lockErr := acquireSchedulerFenceBounded(5 * time.Second)
 				if lockErr != nil || !ok {
 					fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; declining to start (coordination is impossible).")
 					os.Exit(1)
 				}
-				unfence = unlock
+				unfence = fence
 				defer func() {
 					if unfence != nil {
-						unfence()
+						_ = unfence.Close()
 					}
 				}()
 				if reStore, rerr := store.InitStore(config.DBPath); rerr == nil {
@@ -92,12 +93,7 @@ If key=value assignments are provided, it runs an ephemeral minion synchronously
 				}
 			}
 			if !config.DaemonOwnerProven() {
-				switch runDetached(func() {
-					if unfence != nil {
-						unfence()
-						unfence = nil
-					}
-				}) {
+				switch runDetached(unfence) {
 				case bootOK:
 					// daemon confirmed
 				case bootAlreadyRunning:
@@ -255,7 +251,26 @@ const (
 	bootOK
 )
 
-func runDetached(onSpawned func()) bootOutcome {
+// lastSpawnedChildPID is the pid of the detached child this process
+// started (0 before any spawn). Rollback paths use it to tell a real
+// successor daemon — which writes its OWN pid record — apart from our
+// own dying child, whose teardown can hold the lifetime lock for
+// milliseconds under load.
+var lastSpawnedChildPID int
+
+// LastSpawnedChildPID reports the pid captured from the most recent
+// detached boot attempt in this process.
+func LastSpawnedChildPID() int {
+	return lastSpawnedChildPID
+}
+
+// fenceFDEnv names the inherited scheduler-fence descriptor in a spawned
+// child. The parent holds the scheduler flock through the boot; the child
+// receives the SAME open file description and closes its duplicate at its
+// readiness point, so the fence has an owner at every instant.
+const fenceFDEnv = "MINION_FENCE_FD"
+
+func runDetached(fence *os.File) bootOutcome {
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Printf("Failed to get executable path: %v\n", err)
@@ -268,6 +283,13 @@ func runDetached(onSpawned func()) bootOutcome {
 	bootToken := newBootToken()
 	cmd := exec.Command(exe, "run")
 	cmd.Env = append(os.Environ(), daemonSpawnedEnv+"=1", "MINION_BOOT_TOKEN="+bootToken)
+	if fence != nil {
+		// ExtraFiles start at descriptor 3 in the child. Duplicating the
+		// open file description carries the flock: closing the parent's
+		// duplicate after Start transfers the fence without a gap.
+		cmd.ExtraFiles = []*os.File{fence}
+		cmd.Env = append(cmd.Env, fenceFDEnv+"=3")
+	}
 	setSysProcAttr(cmd)
 
 	logFile, err := os.OpenFile(config.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
@@ -284,8 +306,10 @@ func runDetached(onSpawned func()) bootOutcome {
 		fmt.Printf("Failed to start daemon: %v\n", err)
 		return bootFailed
 	}
-	if onSpawned != nil {
-		onSpawned()
+	lastSpawnedChildPID = cmd.Process.Pid
+	if fence != nil {
+		// The child's duplicate now owns the fence: hand off here.
+		_ = fence.Close()
 	}
 
 	// Watch the child directly: a child that dies of a crash or nonzero
@@ -384,6 +408,15 @@ func runDetached(onSpawned func()) bootOutcome {
 			return bootOK
 		}
 		if owned { // ack names our child: it reached post-init boot
+			// ACTUAL child-exit evidence outranks any probe: a child
+			// that has exited — even unreaped, where signal-0 still
+			// answers — is not serving. Check the exit channel BEFORE
+			// trusting a per-process probe.
+			select {
+			case code := <-childExit:
+				return classifyChildExit(code, true, logStart)
+			default:
+			}
 			// Verify OUR CHILD's process directly, never the PID file:
 			// the file can be rewritten (foreign-pid case) after our
 			// child is dead, and a foreign record would otherwise
@@ -393,7 +426,13 @@ func runDetached(onSpawned func()) bootOutcome {
 				return bootOK
 			case config.DaemonProbeConfirmedDead:
 				// Acked and now provably dead: the child initialized,
-				// then died before serving (crash or SIGTERM).
+				// then died before serving (crash or SIGTERM). Reap it
+				// first — the rollback must never race a teardown that
+				// still holds the lifetime lock.
+				select {
+				case <-childExit:
+				case <-time.After(2 * time.Second):
+				}
 				return bootFailed
 			case config.DaemonProbeUnsupported:
 				// The platform cannot classify liveness (Windows): the
@@ -406,38 +445,7 @@ func runDetached(onSpawned func()) bootOutcome {
 		}
 		select {
 		case code := <-childExit:
-			// The child is definitely gone. Classify by evidence:
-			//   - exit 3 with no owned ack: refusal because a PROVEN live
-			//     owner answered first (lifetime lock held / probe Alive);
-			//   - a clean exit with no owned ack: our daemon may have
-			//     finished a normal idle exit (ack lost or unwritable) —
-			//     or a gate/orderly-shutdown exit. The daemon's own log
-			//     separates them: "Shutting down" means SIGTERM'd after
-			//     serving (honest rollback), "Another scheduler" means the
-			//     gate adopted a running master (keep flags); otherwise
-			//     it idled out after a real boot (silent success);
-			//   - every other nonzero exit (incl. 4, coordination
-			//     unavailable): failed boot, honest rollback;
-			//   - exit 0 WITH an owned ack but no done marker: the child
-			//     initialized, then terminated orderly (e.g. SIGTERM)
-			//     without serving → failed boot (fast, not a timeout).
-			if !owned {
-				if code == 3 {
-					return bootAlreadyRunning
-				}
-				if code == 0 {
-					if fi, serr := os.Stat(config.AckPath); serr == nil && !fi.Mode().IsRegular() {
-						// The handshake could never be published (a
-						// directory or path sits at the ack). No log
-						// line can confirm a boot this parent cannot
-						// observe: honest rollback.
-						return bootFailed
-					}
-					return classifyExitZero(logStart)
-				}
-				return bootFailed
-			}
-			return bootFailed
+			return classifyChildExit(code, owned, logStart)
 		default:
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -451,6 +459,47 @@ func runDetached(onSpawned func()) bootOutcome {
 	select {
 	case <-childExit:
 	case <-time.After(3 * time.Second):
+	}
+	return bootFailed
+}
+
+// classifyChildExit turns a definite child exit into a boot outcome. The
+// order encodes the evidence hierarchy: adoption (exit 3), then clean
+// exits classified from the daemon's own log, then everything else is a
+// failed boot. Exit 6 — a spawned child stopped by a signal before it
+// could serve — deliberately lands in the failure branch.
+func classifyChildExit(code int, owned bool, logStart int64) bootOutcome {
+	// The child is definitely gone. Classify by evidence:
+	//   - exit 3 with no owned ack: refusal because a PROVEN live
+	//     owner answered first (lifetime lock held / probe Alive);
+	//   - a clean exit with no owned ack: our daemon may have
+	//     finished a normal idle exit (ack lost or unwritable) —
+	//     or a gate/orderly-shutdown exit. The daemon's own log
+	//     separates them: "Shutting down" means SIGTERM'd after
+	//     serving (honest rollback), "Another scheduler" means the
+	//     gate adopted a running master (keep flags); otherwise
+	//     it idled out after a real boot (silent success);
+	//   - every other nonzero exit (incl. 4, coordination
+	//     unavailable; 5, unpublishable handshake; 6, signal
+	//     shutdown of a spawned child): failed boot, honest rollback;
+	//   - exit 0 WITH an owned ack but no done marker: the child
+	//     initialized, then terminated orderly (e.g. SIGTERM)
+	//     without serving → failed boot (fast, not a timeout).
+	if !owned {
+		if code == 3 {
+			return bootAlreadyRunning
+		}
+		if code == 0 {
+			if fi, serr := os.Stat(config.AckPath); serr == nil && !fi.Mode().IsRegular() {
+				// The handshake could never be published (a
+				// directory or path sits at the ack). No log
+				// line can confirm a boot this parent cannot
+				// observe: honest rollback.
+				return bootFailed
+			}
+			return classifyExitZero(logStart)
+		}
+		return bootFailed
 	}
 	return bootFailed
 }
@@ -632,6 +681,26 @@ func acquireSchedulerLockBounded(wait time.Duration) (unlock func(), acquired bo
 	}
 }
 
+// acquireSchedulerFenceBounded polls TryLockSchedulerFile until the
+// deadline, returning the locked handle itself so it can be handed to a
+// spawned child.
+func acquireSchedulerFenceBounded(wait time.Duration) (fence *os.File, ok bool, err error) {
+	deadline := time.Now().Add(wait)
+	for {
+		f, acquired, ferr := config.TryLockSchedulerFile()
+		if ferr != nil {
+			return nil, false, ferr
+		}
+		if acquired {
+			return f, true, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, false, nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func queueMinionRun(filename string) {
 	if !strings.HasSuffix(filename, ".yaml") && !strings.HasSuffix(filename, ".yml") {
 		filename += ".yaml"
@@ -659,7 +728,7 @@ func queueMinionRun(filename string) {
 	// same way `up` does. Bounded: coordinators hold this lock only for
 	// milliseconds, so a long wait means coordination is broken and the
 	// honest answer is a refusal BEFORE anything is queued or spawned.
-	unlock, ok, lockErr := acquireSchedulerLockBounded(5 * time.Second)
+	fence, ok, lockErr := acquireSchedulerFenceBounded(5 * time.Second)
 	if lockErr != nil {
 		fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; declining to run (coordination is impossible).")
 		os.Exit(1)
@@ -668,7 +737,11 @@ func queueMinionRun(filename string) {
 		fmt.Fprintln(os.Stderr, "Warning: scheduler lock busy; declining to run (another process is mid-transition).")
 		os.Exit(1)
 	}
-	defer unlock()
+	defer func() {
+		if fence != nil {
+			_ = fence.Close()
+		}
+	}()
 
 	// Re-reconcile INSIDE the lock: the scheduler may have died between
 	// the pre-run hook and this acquisition, and the daemon booted below
@@ -692,7 +765,7 @@ func queueMinionRun(filename string) {
 	fmt.Printf("%s\n", successStyle.Render(fmt.Sprintf("Running %s...", displayName)))
 
 	if !isDaemonRunning() {
-		switch runDetached(func() { unlock(); unlock = func() {} }) {
+		switch runDetached(fence) {
 		case bootOK:
 			// start confirmed
 		case bootAlreadyRunning:
@@ -846,6 +919,19 @@ func runDaemon() {
 		fmt.Fprintf(os.Stderr, "Warning: failed to publish boot ack: %v\n", ackErr)
 	}
 
+	// Boot is proven from here on (or this process is about to die): the
+	// scheduler fence handed over by the spawn parent has done its job —
+	// close the inherited descriptor so readers and the idle-exit path can
+	// take the scheduler lock again.
+	if v := os.Getenv(fenceFDEnv); v != "" {
+		os.Unsetenv(fenceFDEnv)
+		if n, aerr := strconv.Atoi(v); aerr == nil {
+			if f := os.NewFile(uintptr(n), "sched-fence"); f != nil {
+				_ = f.Close()
+			}
+		}
+	}
+
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
 
@@ -898,6 +984,15 @@ func runDaemon() {
 		case <-sigChan:
 			fmt.Println()
 			fmt.Printf("%s %s\n", lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(time.Now().Format("2006-01-02 15:04:05")), lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Shutting down... waiting for running tasks to finish"))
+			// A spawned child stopped by a signal did NOT idle out: its
+			// exit must never be classified as a clean empty-fleet
+			// completion. "Starting" followed by "Shutting down" in the
+			// log is every orderly death, including this one — only the
+			// exit code can tell them apart. Exit 6 is that signature;
+			// direct invocations keep the polite exit 0.
+			if daemonSpawnedThisProcess {
+				os.Exit(6)
+			}
 			return
 		}
 	}

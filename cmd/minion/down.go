@@ -35,7 +35,11 @@ Usage:
 	Run: func(cmd *cobra.Command, args []string) {
 		config.LoadEnv()
 
-		if pidTarget != "" {
+		// --pid-target is the TUI-retirement contract: signal EXACTLY
+		// the recorded daemon or nothing at all. Dispatch on the flag
+		// being PRESENT, not on its value — an empty or unparsable
+		// record must never fall through to the unrestricted kill path.
+		if cmd.Flags().Changed("pid-target") {
 			killDaemonTarget(pidTarget)
 			return
 		}
@@ -112,42 +116,85 @@ func killDaemonTarget(record string) {
 		return
 	}
 	pid, err := strconv.Atoi(fields[0])
-	if err != nil {
+	if err != nil || pid <= 0 {
 		return
 	}
-	if runtime.GOOS != "windows" && len(fields) > 1 && !config.VerifyRecordOwnership(pid, fields[1]) {
-		return
+	// A record without its boot-time identity cannot be verified; a
+	// missing or partial target is a REFUSAL, never a wildcard kill.
+	if runtime.GOOS != "windows" {
+		if len(fields) < 2 || !config.VerifyRecordOwnership(pid, fields[1]) {
+			return
+		}
 	}
 	process, err := os.FindProcess(pid)
 	if err != nil {
 		return
 	}
-	// Work that arrived AFTER this retirement was decided keeps the
-	// daemon alive: a queued run or an active job means stopping now
-	// would strand real work. The daemon's own idle exit will retire
-	// it later, honestly.
-	if dbStore, derr := store.InitStore(config.DBPath); derr == nil {
+	// The FINAL decision is serialized with activation: take the
+	// scheduler lock, re-read DB truth, then signal — all in one critical
+	// section. A writer that lands after this decision released the lock
+	// sees no serving owner (or a live one) truthfully; a writer that
+	// landed before it is visible here and vetoes the retirement.
+	// Waiting for the daemon to EXIT happens after the lock is released:
+	// the daemon's own shutdown takes locks, and waiting under them is a
+	// guaranteed cycle.
+	unlock, acquired, lerr := config.TryLockScheduler()
+	if lerr != nil || !acquired {
+		// Coordination impossible, or an activation is in flight right
+		// now: either way this retirement stands down. Its flag flip is
+		// already done; the daemon's own idle check retires it later.
+		return
+	}
+	// Work or schedules that arrived AFTER this retirement was decided
+	// keep the daemon alive: a queued run, an active job, or any active
+	// schedule means stopping now would strand real work (the schedule
+	// may have been re-enabled by another client moments ago). READ
+	// FAILURES also veto — a helper that cannot see the truth must not
+	// act on a guess.
+	if dbStore, derr := store.InitStore(config.DBPath); derr != nil {
+		unlock()
+		return
+	} else {
 		pending := false
-		if q, qerr := dbStore.GetRunQueue(); qerr == nil && len(q) > 0 {
+		if active, aerr := dbStore.GetActiveMinions(); aerr != nil {
+			pending = true
+		} else {
+			for _, isActive := range active {
+				if isActive {
+					pending = true
+					break
+				}
+			}
+		}
+		if q, qerr := dbStore.GetRunQueue(); qerr != nil || len(q) > 0 {
 			pending = true
 		}
-		if jobs, jerr := dbStore.GetActiveJobs(); jerr == nil && len(jobs) > 0 {
+		if jobs, jerr := dbStore.GetActiveJobs(); jerr != nil || len(jobs) > 0 {
 			pending = true
 		}
 		dbStore.Close()
 		if pending {
+			unlock()
 			return
 		}
+	}
+	// Ownership was verified at decision time (record + boot time); this
+	// second check closes the window between that verification and now.
+	if runtime.GOOS != "windows" && !config.VerifyRecordOwnership(pid, fields[1]) {
+		unlock()
+		return
 	}
 
 	if runtime.GOOS != "windows" {
 		if err := process.Signal(syscall.Signal(0)); err != nil {
+			unlock()
 			return // already gone, or never ours
 		}
 		err = process.Signal(syscall.SIGTERM)
 	} else {
 		exec.Command("taskkill", "/PID", fields[0]).Run()
 	}
+	unlock()
 	if err != nil && !strings.Contains(err.Error(), "process already finished") {
 		return
 	}

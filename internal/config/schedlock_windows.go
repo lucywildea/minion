@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"hash/fnv"
+	"os"
 	"syscall"
 	"unsafe"
 )
@@ -93,3 +94,11 @@ func DaemonLockHeld() bool {
 func DaemonLockOwned() bool {
 	return DaemonLockHeld()
 }
+
+// LockSchedulerFile / TryLockSchedulerFile: Windows scheduler
+// coordination already degrades to a no-op grant (see TryLockScheduler),
+// and handle inheritance for a fence is unsupported there. nil means
+// "no fence on this platform".
+func LockSchedulerFile() (*os.File, error) { return nil, nil }
+
+func TryLockSchedulerFile() (*os.File, bool, error) { return nil, true, nil }

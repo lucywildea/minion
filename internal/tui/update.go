@@ -159,6 +159,7 @@ func (m *model) tuiEnsureScheduler() bool {
 func (m *model) tuiToggle(filename string) {
 	m.notice = ""
 	stopDaemon := false
+	retireRecord := ""
 	m.lockedTransition(func() {
 		if !m.reconcileBeforeTransition() {
 			return
@@ -180,48 +181,32 @@ func (m *model) tuiToggle(filename string) {
 			}
 		} else {
 			m.upCount--
-			// Retirement is decided from DB truth, never the cached
-			// counter: minions started by the CLI (or another TUI) are
-			// invisible to upCount, and killing the daemon while ANY
-			// schedule is still active strands it silently.
-			stillServing := false
-			if active, err := m.db.GetActiveMinions(); err == nil {
-				for _, isActive := range active {
-					if isActive {
-						stillServing = true
-						break
-					}
-				}
-			} else {
-				// Cannot read truth: do not retire on a guess.
-				stillServing = true
+			// A retirement is only a candidate here: the helper re-reads
+			// DB truth under the scheduler lock before signaling, so work
+			// or schedules accepted after this decision keep the daemon
+			// alive. The record is captured NOW (decision time), not
+			// after the lock drops: retirement must address the daemon
+			// this decision was about, never one booted in between.
+			if b, rerr := os.ReadFile(config.PIDPath); rerr == nil {
+				retireRecord = strings.TrimSpace(string(b))
 			}
-			if jobs, jerr := m.db.GetActiveJobs(); jerr == nil && len(jobs) > 0 {
-				stillServing = true
-			}
-			if queued, qerr := m.db.GetRunQueue(); qerr == nil && len(queued) > 0 {
-				stillServing = true
-			}
-			if !stillServing {
-				stopDaemon = true
-			}
+			stopDaemon = true
 		}
 	})
-	// Retirement goes out AFTER the scheduler lock is released: `down`
-	// waits for the daemon to exit, and the daemon's own shutdown may
-	// take that same lock. Spawning it inside the locked window is a
-	// guaranteed three-way cycle (TUI → down → daemon → lock).
-	if stopDaemon && config.DaemonOwnerProven() {
-		// Bind the retirement to the daemon that exists NOW: the helper
-		// verifies the pid record's boot time before signaling, so a
-		// successor booted while this spawn was in flight is never hit.
-		record := ""
-		if b, rerr := os.ReadFile(config.PIDPath); rerr == nil {
-			record = strings.TrimSpace(string(b))
-		}
-		c := exec.Command(os.Args[0], "down", "--pid-target", record)
+	// The helper runs OUTSIDE the locked window: it takes the scheduler
+	// lock itself for its final decision (activation serialization), then
+	// signals and waits for exit without holding any lock the daemon's
+	// own shutdown could need.
+	if stopDaemon {
+		// The helper always runs: with an empty record it refuses to
+		// signal anything (`down` rejects missing targets rather than
+		// falling through to an unrestricted kill), while a valid one
+		// lets it re-check schedules/work under the scheduler lock.
+		c := exec.Command(os.Args[0], "down", "--pid-target", retireRecord)
 		_ = c.Run()
-		m.daemonRunning = false
+		if retireRecord != "" {
+			m.daemonRunning = false
+		}
 	}
 }
 

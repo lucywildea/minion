@@ -217,23 +217,81 @@ func probePIDSignal(pid int) DaemonProbe {
 	return DaemonProbeConfirmedDead
 }
 
-// daemonDoneAck reports whether the ack file currently published by this
-// state directory carries the ` done` marker — a daemon that finished (or
-// is finishing) a normal empty-fleet exit. Such a process must never count
-// as a serving owner, even while its OS resources are still draining.
-func daemonDoneAck() bool {
-	// Stat before read: the ack path can be anything a hostile or broken
-	// environment leaves there (a FIFO would block ReadFile forever, a
-	// directory errors). Only a regular file's content is evidence.
+// ackRecord parses the boot-handshake record: "<pid> <bootTime> <token>"
+// with an optional trailing "done". Only a regular file is evidence; the
+// ack path can be anything a hostile or broken environment leaves there
+// (a FIFO would block ReadFile forever, a directory errors).
+func ackRecord() (pid int, fields []string, done bool, ok bool) {
 	if fi, err := os.Stat(AckPath); err != nil || !fi.Mode().IsRegular() {
-		return false
+		return 0, nil, false, false
 	}
 	b, err := os.ReadFile(AckPath)
 	if err != nil {
-		return false
+		return 0, nil, false, false
 	}
 	f := strings.Fields(string(b))
-	return len(f) > 0 && f[len(f)-1] == "done"
+	if len(f) == 0 {
+		return 0, nil, false, false
+	}
+	p, perr := strconv.Atoi(f[0])
+	if perr != nil || p <= 0 {
+		return 0, f, false, false
+	}
+	return p, f, f[len(f)-1] == "done", true
+}
+
+// ackDescribesCurrentRecord reports whether the ack's generation (its
+// recorded pid) matches the CURRENT pid record. A historical ack from an
+// earlier generation — e.g. one left behind before a legacy daemon was
+// started by an older binary — describes nobody now and must never veto
+// present ownership or authorize destructive repair.
+func ackDescribesCurrentRecord(ackPid int) bool {
+	raw, err := os.ReadFile(PIDPath)
+	if err != nil {
+		// No pid record: nobody to disagree with; the ack is the only
+		// generation evidence the directory has.
+		return true
+	}
+	f := strings.Fields(string(raw))
+	if len(f) == 0 {
+		return true
+	}
+	rp, perr := strconv.Atoi(f[0])
+	if perr != nil || rp <= 0 {
+		return true
+	}
+	return rp == ackPid
+}
+
+// bootAckPresent reports a CURRENT-generation boot handshake (not a done
+// marker): our daemon claimed this directory in the present generation.
+func bootAckPresent() bool {
+	pid, _, done, ok := ackRecord()
+	if !ok || done {
+		return false
+	}
+	return ackDescribesCurrentRecord(pid)
+}
+
+// lockFileEvidence reports that OUR daemon ever claimed this state
+// directory: only our daemon creates the lifetime lock file, and it
+// persists after death.
+func lockFileEvidence() bool {
+	_, err := os.Stat(DaemonLockPath)
+	return err == nil
+}
+
+// daemonDoneAck reports whether the ack carries a ` done` marker THAT
+// DESCRIBES THE CURRENT GENERATION — a daemon that finished (or is
+// finishing) a normal empty-fleet exit. A historical done marker from an
+// earlier generation must not count: it would let an old ack veto a live
+// legacy daemon or be mistaken for evidence about the present one.
+func daemonDoneAck() bool {
+	pid, _, done, ok := ackRecord()
+	if !ok || !done {
+		return false
+	}
+	return ackDescribesCurrentRecord(pid)
 }
 
 // DaemonOwnerProven reports evidence that a scheduler is provably serving
@@ -263,6 +321,10 @@ func DaemonVerifiedDead() bool {
 // dead. Everything weaker — including a probe that says dead while a live
 // process still holds the lock, or an unreadable record — is Uncertain.
 func VerifiedDeadState() DaemonProbe {
+	// Snapshot lock-file EXISTENCE before any lock probe runs: probing
+	// opens the lock path with O_CREATE, and a probe-created file must
+	// never become evidence about a daemon that may never have existed.
+	lockExisted := lockFileEvidence()
 	if DaemonLockHeld() {
 		return DaemonProbeUncertain
 	}
@@ -275,7 +337,13 @@ func VerifiedDeadState() DaemonProbe {
 		// serving invisibly right now. Only a state dir that carries
 		// OUR boot handshake proves our daemon existed and is gone —
 		// legacy dirs stay Uncertain and are never repaired blindly.
-		if !PIDFilePresent() && AckPresent() {
+		if !PIDFilePresent() && (bootAckPresent() || (!AckPresent() && lockExisted)) {
+			// Only evidence about the PRESENT generation authorizes
+			// repair: a boot ack naming it, or the lifetime lock file
+			// our daemon creates when no ack contradicts it. A
+			// historical done-ack (an earlier generation exited) can
+			// coexist with a live legacy daemon whose pid record was
+			// lost — that dir stays Uncertain, never blindly repaired.
 			return DaemonProbeConfirmedDead
 		}
 	}

@@ -3,6 +3,7 @@ package minion
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,12 +81,16 @@ Usage:
 		// just-booted daemon is about to legitimize. An UNOPENABLE lock is a
 		// hard refusal — a writer without coordination must fail before
 		// changing state, not proceed unfenced.
-		unlock, lockErr := config.LockScheduler()
+		fence, lockErr := config.LockSchedulerFile()
 		if lockErr != nil {
 			fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; declining to schedule (coordination is impossible).")
 			os.Exit(1)
 		}
-		defer unlock()
+		defer func() {
+			if fence != nil {
+				_ = fence.Close()
+			}
+		}()
 
 		// Re-reconcile INSIDE the lock: the daemon may have died between the
 		// pre-run hook and this lock acquisition, and the flag writes below
@@ -187,7 +192,7 @@ Usage:
 		}
 
 		if !config.DaemonOwnerProven() {
-			outcome := runDetached(func() { unlock(); unlock = func() {} })
+			outcome := runDetached(fence)
 			if outcome == bootAlreadyRunning {
 				// A live master surfaced between the readiness check and
 				// the boot: the flags just written are its authority to
@@ -203,17 +208,31 @@ Usage:
 				// Down. No boot proof means no scheduler is scheduling
 				// anything, so honest-Down beats restoring a possibly
 				// stale Up that no later reconcile could verify anyway.
+				// Serialize the rollback: the child's fence descriptor
+				// died with it, and a racing writer must not interleave
+				// between the successor check and these flag writes.
+				if rf, rerr := config.LockSchedulerFile(); rerr == nil && rf != nil {
+					defer func() { _ = rf.Close() }()
+				}
+				rollbackFailed := false
 				for _, t := range touched {
-					if config.DaemonLockOwned() {
-						// A live scheduler surfaced while our activation
-						// was failing; it legitimately owns the flags
-						// now, and reverting them would kill its work.
+					if successorOwnsState() {
+						// A LIVE successor daemon (its own pid record,
+						// not our dead child's) surfaced while our
+						// activation was failing; it legitimately owns
+						// the flags now, and reverting them would kill
+						// its work.
 						fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup, but a running scheduler now owns this state directory; %s stays scheduled.", t.display)))
 						continue
 					}
-					_ = dbStore.SetMinionStatus(t.name, false)
+					if rerr := dbStore.SetMinionStatus(t.name, false); rerr != nil {
+						rollbackFailed = true
+						fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup AND the rollback could not record Down (%v); %s may still show Up — run `minion list` to repair.", rerr, t.display)))
+						continue
+					}
 					fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup; %s was not scheduled. Use `minion up` to re-enable.", t.display)))
 				}
+				_ = rollbackFailed
 				os.Exit(1)
 			}
 		}
@@ -222,6 +241,51 @@ Usage:
 			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render(fmt.Sprintf("%s is Up", t.display)))
 		}
 	},
+}
+
+// successorOwnsState reports that a daemon OTHER than our own spawned
+// child is provably serving this state directory: the lifetime lock is
+// taken, the pid record names a live process, and that process is not
+// the child this activation started (whose teardown must never be
+// mistaken for a successor — it can hold the lock for milliseconds
+// after death under load).
+func successorOwnsState() bool {
+	if !config.DaemonLockOwned() {
+		return false
+	}
+	raw, err := os.ReadFile(config.PIDPath)
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return false
+	}
+	pid, perr := strconv.Atoi(fields[0])
+	if perr != nil || pid <= 0 {
+		return false
+	}
+	if pid == LastSpawnedChildPID() {
+		return false
+	}
+	if config.ProbeDaemonState() != config.DaemonProbeAlive {
+		return false
+	}
+	// The record naming a live process is not enough: a substituted
+	// record can name ANY live pid (foreign test). A genuine successor
+	// is the process that actually HOLDS the lifetime lock — /proc/locks
+	// names the holder, and it must be the recorded pid.
+	if holders := lockHolderPids(); holders != nil {
+		for _, h := range holders {
+			if h == pid {
+				return true
+			}
+		}
+		return false
+	}
+	// No /proc/locks on this platform: lock ownership plus a live
+	// record is the strongest evidence available.
+	return config.DaemonLockOwned()
 }
 
 func init() {

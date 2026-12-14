@@ -221,6 +221,13 @@ func checkPIDLock() {
 	// a stale record would leave every lost state file unrecoverable.
 	// Exit 3 = adoption semantics for a `run -d` parent.
 	if config.DaemonOwnerProven() {
+		if config.DaemonDying() {
+			// The "owner" has declared shutdown: it will never tick
+			// again, so adopting it strands everything queued or
+			// written for it. Refuse; the caller waits or retries.
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("The scheduler is shutting down; refusing to adopt it (nothing was started)."))
+			os.Exit(4)
+		}
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Render("Another scheduler is already running for this state directory."))
 		os.Exit(3)
 	}
@@ -851,7 +858,16 @@ func queueMinionRun(filename string) {
 	}
 
 	if isDaemonRunning() {
-		deadline := time.Now().Add(5 * time.Second)
+		// A declared shutdown will never tick again: the 5s window is
+		// correct for a healthy-but-slow scheduler, but a dying one
+		// needs the wait to last until its drain releases the lock, or
+		// the queued run is stranded. Bounded by the same drain budget
+		// the `up` path uses.
+		claimWindow := 5 * time.Second
+		if config.DaemonDying() {
+			claimWindow = 45 * time.Second
+		}
+		deadline := time.Now().Add(claimWindow)
 		for time.Now().Before(deadline) {
 			time.Sleep(50 * time.Millisecond)
 			if q, qerr := dbStore.GetRunQueue(); qerr == nil {
@@ -885,7 +901,17 @@ func queueMinionRun(filename string) {
 		// claim window. A fresh boot loads every Up flag it finds; any
 		// stale row must be flipped Down under THIS fence first, so the
 		// new master registers only the intent this invocation carries.
-		if _, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
+		// Boot paths may also clear on the narrower evidence that a
+		// previous generation of OUR scheduler is gone (see
+		// DaemonGenerationGoneForBoot): a read must never act on that,
+		// but a boot that would resurrect every stale row must.
+		bootDead := func() config.DaemonProbe {
+			if config.DaemonGenerationGoneForBoot() {
+				return config.DaemonProbeConfirmedDead
+			}
+			return config.VerifiedDeadState()
+		}
+		if _, rerr := reconcileStaleSchedules(dbStore, bootDead); rerr != nil {
 			fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); refusing to boot. Use `minion up` to re-schedule.\n", rerr)
 			return
 		}

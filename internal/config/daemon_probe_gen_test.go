@@ -59,12 +59,15 @@ func TestDoneAckIsGenerationLinked(t *testing.T) {
 func TestVerifiedDeadStateGenerationRules(t *testing.T) {
 	withStateDir(t)
 
-	// Our boot ack, pid record gone: our generation crashed -> repair.
+	// Our boot ack, pid record gone: NOT enough. A dead generation's ack
+	// can sit beside a live legacy daemon (no lock, no record) that is
+	// serving invisibly — repairing on the ack alone dismantles its
+	// schedule. Only a provably dead PID RECORD authorizes repair.
 	if err := os.WriteFile(AckPath, []byte("123 456 tok"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := VerifiedDeadState(); got != DaemonProbeConfirmedDead {
-		t.Fatalf("boot ack should authorize repair, got %v", got)
+	if got := VerifiedDeadState(); got != DaemonProbeUncertain {
+		t.Fatalf("boot ack without a pid record must stay uncertain, got %v", got)
 	}
 
 	// Historical done ack, no pid file, no lock file: ambiguous -> Uncertain.

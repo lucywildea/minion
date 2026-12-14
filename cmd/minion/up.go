@@ -250,6 +250,22 @@ Usage:
 			os.Exit(1)
 		}
 
+		// The owner seen before the flag write may have received SIGTERM
+		// while we were blocked (a DB lock, a log preflight): a master
+		// that has DECLARED shutdown will never tick again, so "Up while
+		// the owner is alive" would be a phantom. Wait out its bounded
+		// drain, then decide against the truth that follows it.
+		if config.DaemonOwnerProven() && config.DaemonDying() {
+			drainDeadline := time.Now().Add(45 * time.Second)
+			for config.DaemonLockHeld() && time.Now().Before(drainDeadline) {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if config.DaemonLockHeld() {
+				fmt.Fprintln(os.Stderr, "Warning: the scheduler is shutting down but has not exited; nothing was scheduled. Retry once it exits.")
+				os.Exit(1)
+			}
+		}
+
 		if !config.DaemonOwnerProven() {
 			// The owner we saw a moment ago may have died while the flag
 			// write (or its database lock) was pending. A fresh boot
@@ -258,15 +274,37 @@ Usage:
 			// reconcile under the fence — clearing the dead generation's
 			// state — and re-assert only the intent this invocation
 			// carries, then spawn.
-			if reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
+			beforeActive, _ := dbStore.GetActiveMinions()
+			reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState)
+			if rerr != nil {
 				fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); nothing was scheduled. Use `minion up` to re-schedule.\n", rerr)
 				os.Exit(1)
-			} else if reverted > 0 {
-				fmt.Fprintln(os.Stderr,
-					fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
+			}
+			if reverted > 0 {
+				// Only rows OUTSIDE this invocation's own intent belong
+				// in the user notice: revert+re-assert of the touched
+				// rows is internal (the same flip was already reported
+				// by the earlier reconcile when it applied).
+				afterActive, _ := dbStore.GetActiveMinions()
+				touchedName := map[string]bool{}
+				for _, t := range touched {
+					touchedName[t.name] = true
+				}
+				foreign := 0
+				for name, was := range beforeActive {
+					if was && !afterActive[name] && !touchedName[name] {
+						foreign++
+					}
+				}
+				if foreign > 0 {
+					fmt.Fprintln(os.Stderr,
+						fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", foreign))
+				}
 				for _, t := range touched {
 					if err := dbStore.SetMinionStatus(t.name, true); err != nil {
 						fmt.Printf("Error starting %s: %v\n", t.name, err)
+						fmt.Println("Nothing was scheduled.")
+						os.Exit(1)
 					}
 				}
 			}

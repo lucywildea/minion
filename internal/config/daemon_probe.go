@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -334,15 +335,50 @@ func DaemonOwnerProven() bool {
 		return false
 	}
 	fields := strings.Fields(string(raw))
-	if len(fields) == 0 {
-		return false
-	}
+	// A pid-only record (no boot time) cannot bind identity by itself:
+	// any live pid answers "alive" (reviewer's bare-reused case — the
+	// record named an unrelated live process). Accept it only when that
+	// live process is recognizably a Minion binary (pre-boot-time daemons
+	// wrote pid-only records and must keep being adopted); a foreign or
+	// unreadable process stays unproven, and boot paths refuse.
 	pid, perr := strconv.Atoi(fields[0])
 	if perr != nil || pid <= 0 {
 		return false
 	}
+	if len(fields) < 2 {
+		return processLooksLikeMinion(pid)
+	}
 	grade, definitive := ProbeProcessPIDGrade(pid)
 	return grade == DaemonProbeAlive && definitive
+}
+
+// processLooksLikeMinion reports whether the live process's executable is
+// recognizably a Minion binary. Used ONLY to vet pid-only legacy records,
+// whose format cannot bind identity: adopting an unrelated live process
+// would silently strand every flag written for it.
+func processLooksLikeMinion(pid int) bool {
+	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(filepath.Base(exe)), "minion")
+}
+
+// DaemonGenerationGoneForBoot reports evidence that a previous generation
+// of OUR scheduler is gone — sufficient to clear its state immediately
+// BEFORE SPAWNING a scheduler (never for read-only commands: a live
+// legacy daemon can share such a directory invisibly, so reads stay
+// conservative). True when the recorded process is provably dead, or when
+// no record exists but our daemon-only artifacts (the lifetime lock and a
+// boot handshake) prove a dead generation once served here.
+func DaemonGenerationGoneForBoot() bool {
+	if VerifiedDeadState() == DaemonProbeConfirmedDead {
+		return true
+	}
+	if PIDFilePresent() {
+		return false
+	}
+	return AckPresent() && lockFileExists()
 }
 
 // DaemonShutdownIntent reports that the recorded daemon has DECLARED its
@@ -401,20 +437,16 @@ func VerifiedDeadState() DaemonProbe {
 			return DaemonProbeConfirmedDead
 		}
 	case DaemonProbeUncertain:
-		// An absent PID file is ambiguous: an older-version daemon
-		// holds no lifetime lock and writes no ack, so it can be
-		// serving invisibly right now. Only a state dir that carries
-		// OUR boot handshake proves our daemon existed and is gone —
-		// legacy dirs stay Uncertain and are never repaired blindly.
-		if !PIDFilePresent() && bootAckPresent() {
-			// Only evidence about the PRESENT generation authorizes
-			// repair: a boot ack naming it, or the lifetime lock file
-			// our daemon creates when no ack contradicts it. A
-			// historical done-ack (an earlier generation exited) can
-			// coexist with a live legacy daemon whose pid record was
-			// lost — that dir stays Uncertain, never blindly repaired.
-			return DaemonProbeConfirmedDead
-		}
+		// An absent PID file is ambiguous: an older-version daemon holds
+		// no lifetime lock and writes no ack, so it can be serving
+		// invisibly right now — and a DEAD generation's boot ack can sit
+		// in the same directory (reviewer's legacy-ack case: repairing on
+		// that ack alone dismantled a live legacy daemon's schedule).
+		// Without a PID record that is provably dead, the ack proves only
+		// that SOME generation once booted, never that none is serving:
+		// stay Uncertain. Crash recovery is unaffected — a crashed daemon
+		// leaves its PID record, and that record's confirmed death is the
+		// authorization.
 	}
 	return DaemonProbeUncertain
 }

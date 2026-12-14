@@ -48,7 +48,10 @@ func bootTimeOf(t *testing.T, pid int) string {
 }
 
 func TestProbeDaemonStateClassifiesFromPIDFile(t *testing.T) {
-	if runtime.GOOS != "linux" {
+	// The overlay builds that simulate other platforms compile with
+	// GOOS=linux but switch the probe's own dispatch; skip whenever the
+	// EFFECTIVE probe is unsupported, not just when GOOS says so.
+	if runtime.GOOS != "linux" || ProbeDaemonState() == DaemonProbeUnsupported {
 		t.Skip("probe classification is fully reliable on linux only")
 	}
 

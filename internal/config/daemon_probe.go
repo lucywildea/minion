@@ -445,6 +445,32 @@ func stateHomeRoot() string {
 	return filepath.Clean(filepath.Dir(filepath.Dir(cfgDir)))
 }
 
+// holdsHomeArtifacts reports whether pid has an open handle on this
+// state directory (the lifetime lock, the schedule lock or the DB). A
+// serving scheduler holds at least one for its whole life; an unrelated
+// program that merely accepts a "serve" verb and a shared HOME does not
+// (reviewer: rclone serve http).
+func holdsHomeArtifacts(pid int) bool {
+	dir := normalizeHomePath(stateHomeRoot())
+	if dir == "" {
+		return false
+	}
+	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		link, lerr := os.Readlink(filepath.Join(fmt.Sprintf("/proc/%d/fd", pid), e.Name()))
+		if lerr != nil {
+			continue
+		}
+		if strings.HasPrefix(normalizeHomePath(link), dir) {
+			return true
+		}
+	}
+	return false
+}
+
 // classifyForHome inspects pid: does it belong to this home, and is it a
 // serving scheduler or a client? A process running with a different HOME is
 // never ours, whatever its binary is called.
@@ -493,9 +519,26 @@ func classifyForHome(pid int) (ProcessRole, bool) {
 		verb = a
 		break
 	}
+	corroborated := holdsHomeArtifacts(pid)
+	if !corroborated {
+		if exe, eerr := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); eerr == nil &&
+			strings.Contains(strings.ToLower(filepath.Base(exe)), "minion") {
+			corroborated = true
+		}
+	}
 	for _, a := range []string{verb} {
 		if a == "daemon" || a == "serve" {
-			return RoleServer, true
+			// The verb alone is not enough: `rclone serve http` in the
+			// same HOME must never count as a scheduler (reviewer:
+			// round15 rclone). Classify it as a CLIENT: clients never
+			// block repair and never get adopted, so the UI and CLI
+			// proceed normally instead of stalling silently. A renamed
+			// legacy daemon is still recognised as a server because it
+			// holds this home's lock/DB.
+			if corroborated {
+				return RoleServer, true
+			}
+			return RoleClient, true
 		}
 		if a == "run" {
 			// `run` is BOTH the one-shot launcher (a client that boots a
@@ -506,7 +549,7 @@ func classifyForHome(pid int) (ProcessRole, bool) {
 			// Counting the launcher made every boot see its own parent
 			// as an owner (reviewer: ui-cli); ignoring bare `run` made a
 			// live legacy daemon invisible (reviewer: legacy-lost).
-			if strings.Contains(string(env), "MINION_DAEMON_SPAWNED=1") || len(args) == 2 {
+			if strings.Contains(string(env), "MINION_DAEMON_SPAWNED=1") || (len(args) == 2 && corroborated) {
 				return RoleServer, true
 			}
 			continue
@@ -574,6 +617,12 @@ func ServingSchedulerForHome() bool { return scanHomeServers() == HomeScanServer
 // ProcessServesThisHome reports whether pid is a serving scheduler for this
 // state directory (same HOME + serving subcommand).
 func ProcessServesThisHome(pid int) bool { return minionServesHome(pid) }
+
+// ProcessBelongsToHome reports whether pid belongs to this state directory
+// (same HOME) regardless of role. Signalling decisions use this: a
+// foreground master recorded in our own pid file is ours even though its
+// argv looks like a client (reviewer: round15 down-flag).
+func ProcessBelongsToHome(pid int) bool { _, ours := classifyForHome(pid); return ours }
 
 // liveMinionServesHome reports whether a serving scheduler for this home is
 // alive. Clients (an open TUI, a one-shot CLI) do not count.

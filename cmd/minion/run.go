@@ -1213,6 +1213,13 @@ func runDaemon() {
 				emptyTicks = 0
 			}
 		case <-sigChan:
+			// Stop FUTURE occurrences first. The cron library runs its
+			// own timer goroutine, so draining in this select case left
+			// scheduled jobs firing during shutdown: a job ran one
+			// minute after `down` was requested (reviewer: round15
+			// drain cron-after-down). c.Stop() lets in-flight runs
+			// finish and starts no new ones.
+			c.Stop()
 			// Declare the death on record BEFORE draining: from this
 			// instant the scheduler must never be adopted, queued onto
 			// or handed new flags, even though it still answers probes
@@ -1351,6 +1358,15 @@ func processRunQueue(ctx context.Context, dbStore *store.Store, activeCancels *s
 	spawned := false
 	for _, filename := range queue {
 		m, err := config.LoadMinion(filename)
+		// A queued run is consent for the job AS CONFIGURED NOW. If the
+		// operator disabled it while the request waited, executing it
+		// would resurrect work they explicitly turned off (reviewer:
+		// round15 aged-disabled). Drop the stale intent instead.
+		if err == nil && m.Enabled != nil && !*m.Enabled {
+			logMessage("WARN", m.Name, "Queued run dropped: the job is disabled.")
+			_ = dbStore.DequeueRun(filename)
+			continue
+		}
 		if err == nil {
 			logMessage("INFO", m.Name, "Triggering immediate manual execution from queue.")
 			// Execute in background routine so we don't block the 1s

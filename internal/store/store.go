@@ -79,8 +79,14 @@ func InitStore(dbPath string) (*Store, error) {
 		PRIMARY KEY (file_path, minion_filename)
 	);`
 
-	_, err = db.Exec(createTableQuery)
-	if err != nil {
+	// DDL is a WRITE: running CREATE TABLE IF NOT EXISTS against a schema
+	// that is already current still takes a write lock and fails with
+	// SQLITE_BUSY while another process holds a transaction. A plain open
+	// of an existing database must not need a write at all (reviewer:
+	// contention timeout). Probe sqlite_master first.
+	if current, probeErr := schemaTablesPresent(db); probeErr == nil && current {
+		// nothing to create
+	} else if _, err = db.Exec(createTableQuery); err != nil {
 		return nil, fmt.Errorf("failed to create tables: %w", err)
 	}
 
@@ -89,6 +95,17 @@ func InitStore(dbPath string) (*Store, error) {
 	}
 
 	return &Store{db: db}, nil
+}
+
+// schemaTablesPresent reports whether every table this binary expects
+// already exists. Read-only.
+func schemaTablesPresent(db *sql.DB) (bool, error) {
+	want := []string{"scraped_pages", "discarded_urls", "active_jobs", "minion_status", "run_queue", "abort_queue", "chain_inbox", "character_state", "file_hashes"}
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('scraped_pages','discarded_urls','active_jobs','minion_status','run_queue','abort_queue','chain_inbox','character_state','file_hashes')").Scan(&n); err != nil {
+		return false, err
+	}
+	return n == len(want), nil
 }
 
 func migrateSchema(db *sql.DB) error {
@@ -130,6 +147,14 @@ func migrateSchema(db *sql.DB) error {
 		}
 	}
 
+	// Same discipline as the DDL above: only write when there is actually
+	// something to backfill, so opening a current database is read-only
+	// and can never fail on a held writer.
+	var missing int
+	_ = db.QueryRow("SELECT COUNT(*) FROM character_state WHERE created_at IS NULL").Scan(&missing)
+	if missing == 0 {
+		return nil
+	}
 	_, err := db.Exec("UPDATE character_state SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL")
 	return err
 }

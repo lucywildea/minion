@@ -238,7 +238,17 @@ Usage:
 				}
 
 				prior := dbStore.GetMinionStatus(m.Filename)
-				if err := dbStore.SetMinionStatusOwned(m.Filename, true, os.Getpid()); err != nil {
+				err := dbStore.SetMinionStatusOwned(m.Filename, true, os.Getpid())
+				if err != nil && isBusyErr(err) {
+					// Transient contention is per-ROW: the writer promised
+					// nothing about the other rows, which must keep the
+					// activation they already earned (reviewer: contention
+					// timeout). A deterministic refusal below is systemic
+					// and rolls the batch back instead.
+					fmt.Printf("Error starting %s: %v\n", m.Name, err)
+					continue
+				}
+				if err != nil {
 					fmt.Printf("Error starting %s: %v\n", m.Name, err)
 					writeFailures = append(writeFailures, m.Name)
 					continue
@@ -263,6 +273,13 @@ Usage:
 		rollback := func(reason string) {
 			var failed []string
 			for _, t := range touched {
+				if t.prior {
+					// The row was serving before this batch: leave it
+					// untouched. Compensation restores the PRIOR state,
+					// it does not force everything Down (reviewer:
+					// round15 live-partial).
+					continue
+				}
 				if err := dbStore.SetMinionStatus(t.name, false); err != nil {
 					// A constraint may refuse the Down VALUE while still
 					// allowing the row to go away; absence reads as Down
@@ -442,6 +459,14 @@ Usage:
 // the child this activation started (whose teardown must never be
 // mistaken for a successor — it can hold the lock for milliseconds
 // after death under load).
+func isBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "locked") || strings.Contains(msg, "busy")
+}
+
 func successorOwnsState() bool {
 	if !config.DaemonLockOwned() {
 		return false

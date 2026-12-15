@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"os"
 	"testing"
 	"time"
@@ -176,5 +177,45 @@ func TestGetRunQueueKeepsAgedRows(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("aged queued run was discarded by GetRunQueue: %v", queue)
+	}
+}
+
+// Opening a database whose schema is already current must be read-only:
+// with another writer holding a transaction, InitStore used to fail on
+// SQLITE_BUSY from unconditional DDL (reviewer: contention/writer timeout).
+func TestInitStoreReadOnlyWhenSchemaCurrent(t *testing.T) {
+	dbPath := "/tmp/minion_test_" + t.Name() + ".db"
+	defer os.Remove(dbPath)
+	first, err := InitStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Exec("ROLLBACK")
+
+	done := make(chan error, 1)
+	go func() {
+		s2, err := InitStore(dbPath)
+		if err == nil {
+			s2.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("InitStore failed while schema was current: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("InitStore blocked opening a current schema")
 	}
 }

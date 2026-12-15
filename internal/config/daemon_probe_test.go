@@ -173,3 +173,42 @@ func TestUnsupportedPlatformNeverClassifiesDead(t *testing.T) {
 		t.Fatalf("windows: want unsupported, got %d", got)
 	}
 }
+
+// ProcessServesThisHome must reject a live process belonging to a DIFFERENT
+// state directory: a record copied between homes must never authorize
+// signaling the other installation's scheduler (reviewer: copied-space /
+// other-down / other-target).
+func TestProcessServesThisHomeRejectsForeignHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no /proc on windows")
+	}
+	foreign := exec.Command("sleep", "30")
+	foreign.Env = append(os.Environ(), "HOME="+t.TempDir())
+	if err := foreign.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = foreign.Process.Kill(); _, _ = foreign.Process.Wait() }()
+	if _, ours := classifyForHome(foreign.Process.Pid); ours {
+		t.Fatal("process of a foreign HOME was classified as ours")
+	}
+	if ProcessServesThisHome(foreign.Process.Pid) {
+		t.Fatal("foreign process was treated as serving this home")
+	}
+
+	same := exec.Command("sleep", "30")
+	same.Env = os.Environ()
+	if err := same.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = same.Process.Kill(); _, _ = same.Process.Wait() }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, ours := classifyForHome(same.Process.Pid); ours {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("same-HOME process never classified as ours")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

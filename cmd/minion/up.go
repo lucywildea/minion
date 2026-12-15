@@ -226,6 +226,7 @@ Usage:
 			display string
 		}
 		startedCount := 0
+		var writeFailures []string
 		for _, m := range minions {
 			if target == "all" || m.Filename == target || m.Name == target {
 				if m.Enabled != nil && !*m.Enabled {
@@ -239,6 +240,7 @@ Usage:
 				prior := dbStore.GetMinionStatus(m.Filename)
 				if err := dbStore.SetMinionStatusOwned(m.Filename, true, os.Getpid()); err != nil {
 					fmt.Printf("Error starting %s: %v\n", m.Name, err)
+					writeFailures = append(writeFailures, m.Name)
 					continue
 				}
 				startedCount++
@@ -262,7 +264,13 @@ Usage:
 			var failed []string
 			for _, t := range touched {
 				if err := dbStore.SetMinionStatus(t.name, false); err != nil {
-					failed = append(failed, t.name)
+					// A constraint may refuse the Down VALUE while still
+					// allowing the row to go away; absence reads as Down
+					// by contract, so deleting is an honest compensation
+					// (reviewer: restore-fail).
+					if delErr := dbStore.DeleteMinionStatus(t.name); delErr != nil {
+						failed = append(failed, t.name)
+					}
 				}
 			}
 			if len(failed) > 0 {
@@ -270,6 +278,14 @@ Usage:
 			}
 			fmt.Fprintln(os.Stderr, reason)
 			os.Exit(1)
+		}
+
+		if len(writeFailures) > 0 {
+			// A partially written fleet is not a success: `up all` that
+			// activated one row while another was refused must compensate
+			// the ones it wrote and fail, or the caller believes a
+			// half-populated fleet is running (reviewer: partial).
+			rollback(fmt.Sprintf("Nothing was scheduled: %d minion(s) could not be activated.", len(writeFailures)))
 		}
 
 		if startedCount == 0 {
@@ -398,7 +414,11 @@ Usage:
 						fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup, but a running scheduler now owns this state directory; %s stays scheduled.", t.display)))
 						continue
 					}
-					if rerr := dbStore.SetMinionStatus(t.name, false); rerr != nil {
+					rerr := dbStore.SetMinionStatus(t.name, false)
+					if rerr != nil {
+						rerr = dbStore.DeleteMinionStatus(t.name)
+					}
+					if rerr != nil {
 						rollbackFailed = true
 						fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Scheduler daemon failed to confirm startup AND the rollback could not record Down (%v); %s may still show Up — run `minion list` to repair.", rerr, t.display)))
 						continue

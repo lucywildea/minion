@@ -184,6 +184,13 @@ func killDaemonTarget(record string) {
 		unlock()
 		return
 	}
+	// A record naming a LIVE process of another state directory is a
+	// copied/stale artifact: never signal it (reviewer: other-target).
+	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && !config.ProcessServesThisHome(pid) {
+		unlock()
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded scheduler belongs to a different state directory; refusing to stop it."))
+		return
+	}
 
 	if runtime.GOOS != "windows" {
 		if err := process.Signal(syscall.Signal(0)); err != nil {
@@ -237,6 +244,15 @@ func killDaemon() {
 	if runtime.GOOS != "windows" && len(fields) > 1 && !config.VerifyRecordOwnership(pid, fields[1]) {
 		// Record no longer matches a live child process: refuse quietly.
 		_ = os.Remove(config.PIDPath)
+		return
+	}
+	// Same PID, same boot time, WRONG state directory: a record copied
+	// from another installation must never let `down` kill that
+	// installation's scheduler (reviewer: other-down). Zombies are
+	// exempt: they serve nothing and this path must still reap them.
+	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && !config.ProcessServesThisHome(pid) {
+		_ = os.Remove(config.PIDPath)
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded scheduler belongs to a different state directory; refusing to stop it."))
 		return
 	}
 

@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 func TestStore(t *testing.T) {
@@ -113,5 +114,67 @@ func TestStore(t *testing.T) {
 	}
 	if deleted == 0 {
 		t.Fatal("expected some deleted records")
+	}
+}
+
+// QueueRun must REFRESH the request time on re-queue: a stale timestamp
+// let an operator's second ask expire inside the fresh boot's first tick
+// and vanish silently (reviewer: retry-expired / retry-elapsed).
+func TestQueueRunRefreshesRequestTime(t *testing.T) {
+	dbPath := "/tmp/minion_test_" + t.Name() + ".db"
+	defer os.Remove(dbPath)
+	s, err := InitStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.QueueRun("a.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if err := s.QueueRun("a.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	var at string
+	if err := s.db.QueryRow("SELECT requested_at FROM run_queue WHERE minion_filename = 'a.yaml'").Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(parsed) > time.Second {
+		t.Fatalf("requested_at was not refreshed by re-queue: %s", at)
+	}
+}
+
+// GetRunQueue must NOT discard by age: a frozen or briefly unreachable
+// scheduler still has to execute the operator's explicit request when it
+// returns (reviewer: crosschecks stalled). Freshness is the CLI's
+// claim-window concern only.
+func TestGetRunQueueKeepsAgedRows(t *testing.T) {
+	dbPath := "/tmp/minion_test_" + t.Name() + ".db"
+	defer os.Remove(dbPath)
+	s, err := InitStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	old := time.Now().Add(-10 * time.Minute).Format(time.RFC3339Nano)
+	if _, err := s.db.Exec("INSERT OR REPLACE INTO run_queue (minion_filename, requested_at) VALUES (?, ?)", "old.yaml", old); err != nil {
+		t.Fatal(err)
+	}
+	queue, err := s.GetRunQueue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, q := range queue {
+		if q == "old.yaml" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("aged queued run was discarded by GetRunQueue: %v", queue)
 	}
 }

@@ -220,6 +220,16 @@ func checkPIDLock() {
 	// lifetime lock arbitrates where coordination exists, and refusing on
 	// a stale record would leave every lost state file unrecoverable.
 	// Exit 3 = adoption semantics for a `run -d` parent.
+	if !config.DaemonOwnerProven() && config.ServingSchedulerForHome() {
+		// A live serving scheduler exists even though the record/lock
+		// cannot prove it (a legacy release keeps no lifetime lock and
+		// its pid file may be gone). Booting here would run a second
+		// master beside it and double-schedule every row (reviewer:
+		// legacy-done). Exit 3 = contention: launchers adopt the
+		// existing master and leave their flag for its next tick.
+		fmt.Println("Another scheduler is already serving this state directory; the running master will adopt the change. Not starting a second one.")
+		os.Exit(3)
+	}
 	if config.DaemonOwnerProven() {
 		if config.DaemonDying() {
 			// The "owner" has declared shutdown: it will never tick

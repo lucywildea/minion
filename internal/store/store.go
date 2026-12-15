@@ -232,6 +232,14 @@ func (s *Store) AdoptMinions(ownerPid int, names []string) error {
 	return tx.Commit()
 }
 
+// DeleteMinionStatus removes a status row entirely. Absence means Down
+// everywhere this store is read, so this is the honest fallback when a
+// database constraint refuses to record the Down value itself.
+func (s *Store) DeleteMinionStatus(minionFilename string) error {
+	_, err := s.db.Exec("DELETE FROM minion_status WHERE minion_filename = ?", minionFilename)
+	return err
+}
+
 func (s *Store) GetActiveMinions() (map[string]bool, error) {
 	rows, err := s.db.Query("SELECT minion_filename FROM minion_status WHERE is_active = 1")
 	if err != nil {
@@ -267,7 +275,11 @@ func (s *Store) GetMinionStatus(minionFilename string) bool {
 }
 
 func (s *Store) QueueRun(minionFilename string) error {
-	_, err := s.db.Exec("INSERT OR IGNORE INTO run_queue (minion_filename, requested_at) VALUES (?, ?)", minionFilename, time.Now())
+	// REPLACE, not IGNORE: an operator asking again for a run must refresh
+	// the request time. Keeping a stale timestamp let a retried run expire
+	// inside the fresh boot's first tick and vanish silently (reviewer:
+	// retry-expired / retry-elapsed).
+	_, err := s.db.Exec("INSERT OR REPLACE INTO run_queue (minion_filename, requested_at) VALUES (?, ?)", minionFilename, time.Now())
 	return err
 }
 
@@ -284,7 +296,6 @@ func (s *Store) GetRunQueue() ([]string, error) {
 	defer rows.Close()
 
 	var queue []string
-	var toDequeue []string
 
 	for rows.Next() {
 		var filename string
@@ -301,29 +312,29 @@ func (s *Store) GetRunQueue() ([]string, error) {
 			if parseErr != nil {
 				parsed, parseErr = time.Parse("2006-01-02 15:04:05.999999999-07:00", reqAtStr)
 			}
+			_ = parsed
+			_ = parseErr
 
-			// Defense in depth: silently discard if stale
-			if parseErr == nil && time.Since(parsed) >= 2*time.Minute {
-				toDequeue = append(toDequeue, filename)
-				continue
-			}
+			// Do NOT discard by age here. A queued run is explicit
+			// operator intent; a scheduler that was frozen, stalled or
+			// briefly unreachable must still execute it when it comes
+			// back (reviewer: crosschecks stalled). Freshness is the
+			// CLI's claim-window concern (RunQueueState), never a reason
+			// for the daemon to throw work away.
 
 			queue = append(queue, filename)
 		}
-	}
-
-	for _, f := range toDequeue {
-		_, _ = s.db.Exec("DELETE FROM run_queue WHERE minion_filename = ?", f)
 	}
 
 	return queue, nil
 }
 
 // RunQueueState reports whether a queued run is still present and whether
-// its request is still fresh (under the two-minute expiry), WITHOUT the
-// purge GetRunQueue performs. Claim detection must never destroy the row
-// it is trying to observe: the old poll loop let expiry look like a claim
-// and reported success for a run that never executed (reviewer).
+// its request is still fresh (under the two-minute claim window). It never
+// destroys the row it is observing: the old poll loop let expiry look like
+// a claim and reported success for a run that never executed (reviewer).
+// Expiry only governs the CLI's claim window — the daemon still executes a
+// queued run however old it is.
 func (s *Store) RunQueueState(minionFilename string) (present bool, fresh bool, err error) {
 	var reqAtStr string
 	row := s.db.QueryRow("SELECT requested_at FROM run_queue WHERE minion_filename = ?", minionFilename)

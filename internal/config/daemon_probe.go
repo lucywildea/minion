@@ -482,7 +482,18 @@ func classifyForHome(pid int) (ProcessRole, bool) {
 		return RoleUnknown, true
 	}
 	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+	// Only the FIRST non-flag argument is a subcommand. Scanning every
+	// argument let an unrelated program invoked as `python worker.py serve`
+	// count as a scheduler and block real boots (reviewer: other-serve).
+	verb := ""
 	for _, a := range args[1:] {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		verb = a
+		break
+	}
+	for _, a := range []string{verb} {
 		if a == "daemon" || a == "serve" {
 			return RoleServer, true
 		}
@@ -533,10 +544,17 @@ func scanHomeServers() HomeScanResult {
 		if !ours {
 			continue
 		}
-		if role == RoleServer {
+		switch role {
+		case RoleServer:
 			return HomeScanServer
+		case RoleClient:
+			// An open TUI or a one-shot CLI in this home is NOT a serving
+			// scheduler and must not block repair — treating clients as
+			// "inconclusive" kept a dead generation's rows alive and let
+			// the next boot resurrect them (reviewer: ui-missing).
+		default:
+			result = HomeScanInconclusive
 		}
-		result = HomeScanInconclusive
 	}
 	return result
 }
@@ -548,6 +566,14 @@ func minionServesHome(pid int) bool {
 	role, ours := classifyForHome(pid)
 	return ours && role == RoleServer
 }
+
+// ServingSchedulerForHome reports whether any live process is serving THIS
+// state directory (role-aware: clients never count).
+func ServingSchedulerForHome() bool { return scanHomeServers() == HomeScanServer }
+
+// ProcessServesThisHome reports whether pid is a serving scheduler for this
+// state directory (same HOME + serving subcommand).
+func ProcessServesThisHome(pid int) bool { return minionServesHome(pid) }
 
 // liveMinionServesHome reports whether a serving scheduler for this home is
 // alive. Clients (an open TUI, a one-shot CLI) do not count.

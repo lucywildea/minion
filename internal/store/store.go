@@ -101,6 +101,19 @@ func migrateSchema(db *sql.DB) error {
 		}
 	}
 
+	// minion_status.owner_pid records WHICH process generation wrote the
+	// current status row. The activating CLI writes with its own pid and
+	// the serving daemon adopts the rows it schedules; a retiring daemon
+	// then clears only the rows it owned. Without this, exit-cleanup wiped
+	// every active row — including an activation a successor had already
+	// accepted (reviewer: write-term).
+	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('minion_status') WHERE name='owner_pid'").Scan(&hasCol)
+	if hasCol == 0 {
+		if _, err := db.Exec("ALTER TABLE minion_status ADD COLUMN owner_pid INTEGER DEFAULT 0"); err != nil {
+			return fmt.Errorf("migrate minion_status.owner_pid: %w", err)
+		}
+	}
+
 	var count int
 	_ = db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pet_state'").Scan(&count)
 	if count > 0 {
@@ -172,8 +185,51 @@ func (s *Store) MarkJobDone(minionFilename string) error {
 }
 
 func (s *Store) SetMinionStatus(minionFilename string, isActive bool) error {
-	_, err := s.db.Exec("INSERT OR REPLACE INTO minion_status (minion_filename, is_active) VALUES (?, ?)", minionFilename, isActive)
+	// Un-owned by default: the CLI activation path that needs exit-cleanup
+	// accounting uses SetMinionStatusOwned instead.
+	_, err := s.db.Exec("INSERT OR REPLACE INTO minion_status (minion_filename, is_active, owner_pid) VALUES (?, ?, 0)", minionFilename, isActive)
 	return err
+}
+
+// SetMinionStatusOwned is SetMinionStatus plus the writer's pid, so a
+// later exit-cleanup can tell its own rows from a successor's.
+func (s *Store) SetMinionStatusOwned(minionFilename string, isActive bool, ownerPid int) error {
+	_, err := s.db.Exec("INSERT OR REPLACE INTO minion_status (minion_filename, is_active, owner_pid) VALUES (?, ?, ?)", minionFilename, isActive, ownerPid)
+	return err
+}
+
+// GetOwnedActiveMinions lists the active rows whose writer generation is
+// exactly ownerPid.
+func (s *Store) GetOwnedActiveMinions(ownerPid int) ([]string, error) {
+	rows, err := s.db.Query("SELECT minion_filename FROM minion_status WHERE is_active = 1 AND owner_pid = ?", ownerPid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if rows.Scan(&name) == nil {
+			names = append(names, name)
+		}
+	}
+	return names, rows.Err()
+}
+
+// AdoptMinions stamps ownerPid onto the given rows: the serving daemon
+// becomes responsible for clearing exactly these when it exits.
+func (s *Store) AdoptMinions(ownerPid int, names []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, name := range names {
+		if _, err := tx.Exec("UPDATE minion_status SET owner_pid = ? WHERE minion_filename = ?", ownerPid, name); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetActiveMinions() (map[string]bool, error) {
@@ -261,6 +317,35 @@ func (s *Store) GetRunQueue() ([]string, error) {
 	}
 
 	return queue, nil
+}
+
+// RunQueueState reports whether a queued run is still present and whether
+// its request is still fresh (under the two-minute expiry), WITHOUT the
+// purge GetRunQueue performs. Claim detection must never destroy the row
+// it is trying to observe: the old poll loop let expiry look like a claim
+// and reported success for a run that never executed (reviewer).
+func (s *Store) RunQueueState(minionFilename string) (present bool, fresh bool, err error) {
+	var reqAtStr string
+	row := s.db.QueryRow("SELECT requested_at FROM run_queue WHERE minion_filename = ?", minionFilename)
+	if serr := row.Scan(&reqAtStr); serr != nil {
+		if serr == sql.ErrNoRows {
+			return false, false, nil
+		}
+		return false, false, serr
+	}
+	parsed, perr := time.Parse(time.RFC3339Nano, reqAtStr)
+	if perr != nil {
+		parsed, perr = time.Parse("2006-01-02 15:04:05", reqAtStr)
+	}
+	if perr != nil {
+		parsed, perr = time.Parse("2006-01-02 15:04:05.999999999-07:00", reqAtStr)
+	}
+	if perr != nil {
+		// Unparseable timestamp: present, freshness unknown -> treat as
+		// fresh so disappearance still counts as a claim, never expiry.
+		return true, true, nil
+	}
+	return true, time.Since(parsed) < 2*time.Minute, nil
 }
 
 func (s *Store) QueueAbort(minionFilename string) error {

@@ -321,6 +321,13 @@ func DaemonOwnerProven() bool {
 	if DaemonLockOwned() {
 		return true
 	}
+	// A serving scheduler of this home is an owner even when it writes no
+	// record at all (legacy daemons): adoption and launch gates must see
+	// it, not just DaemonRunning (reviewer: `up` booted a second master
+	// beside a legacy daemon whose PID file was lost).
+	if scanHomeServers() == HomeScanServer {
+		return true
+	}
 	// The probe says Alive — but a bare liveness signal answers success
 	// for an UNREAPED ZOMBIE (round-10 review finding). Ownership is
 	// only proven when the recorded pid's answer is definitive (a
@@ -348,11 +355,23 @@ func DaemonOwnerProven() bool {
 	if perr != nil || pid <= 0 {
 		return false
 	}
+	if pid == os.Getpid() {
+		// The record names THIS process: a daemon asking whether
+		// "another owner" exists must not count itself (it just took
+		// the lifetime lock and wrote its own record).
+		return false
+	}
 	if len(fields) < 2 {
 		return minionServesHome(pid)
 	}
 	grade, definitive := ProbeProcessPIDGrade(pid)
-	return grade == DaemonProbeAlive && definitive
+	if grade != DaemonProbeAlive || !definitive {
+		return false
+	}
+	// Liveness of the recorded pid does not establish WHICH state
+	// directory it serves: a copied two-field record naming another
+	// home's daemon must not be adopted here (reviewer's home-copy case).
+	return minionServesHome(pid)
 }
 
 // DaemonShutdownIntent reports that the recorded daemon has DECLARED its
@@ -373,7 +392,18 @@ func DaemonShutdownIntent() bool {
 // record. No writer may queue work onto, adopt, or hand flags to such a
 // process — it will never tick again.
 func DaemonDying() bool {
-	return DaemonTerminationPending() || DaemonShutdownIntent()
+	if !DaemonTerminationPending() && !DaemonShutdownIntent() {
+		return false
+	}
+	// A signal or shutdown ack describes a death IN PROGRESS only while
+	// the generation it names still exists. A shutting-down ack outlives
+	// its writer; once that generation is gone it must stop vetoing the
+	// next activation (reviewer: the last schedule could never be turned
+	// back on).
+	if DaemonLockHeld() || DaemonOwnerProven() {
+		return true
+	}
+	return scanHomeServers() == HomeScanServer
 }
 
 // DaemonVerifiedDead reports that no lock is held and the recorded process
@@ -384,70 +414,145 @@ func DaemonVerifiedDead() bool {
 	return !DaemonLockHeld() && ProbeDaemonState() == DaemonProbeConfirmedDead
 }
 
-// minionServesHome reports whether pid is a Minion process whose HOME is
-// THIS home: a pid-only record must bind to the state directory we actually
-// coordinate (reviewer's wrong-home case: a real Minion from a different
-// HOME must never be adopted as our owner). Binary NAME alone is not
-// ownership; the served home is.
-func minionServesHome(pid int) bool {
-	if pid <= 0 || pid == os.Getpid() {
-		return false
+// ProcessRole classifies a live process relative to THIS state directory.
+type ProcessRole int
+
+const (
+	RoleUnknown ProcessRole = iota
+	RoleClient
+	RoleServer
+)
+
+// servingVerbs are the subcommands that make a process an actual scheduler.
+// A TUI or a one-shot CLI carries none of them, so an open UI can never be
+// mistaken for an owner (reviewer: an idle TUI blocked `run` and suppressed
+// repair without any scheduler existing).
+var servingVerbs = map[string]bool{"daemon": true, "run": true, "serve": true}
+
+func normalizeHomePath(p string) string {
+	if p == "" {
+		return ""
 	}
-	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	if err != nil {
-		return false
-	}
-	if !strings.Contains(strings.ToLower(filepath.Base(exe)), "minion") {
-		return false
-	}
-	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
-	if err != nil {
-		return false
-	}
-	want := stateHomeRoot()
-	if want == "" {
-		return false
-	}
-	for _, kv := range strings.Split(string(env), "\x00") {
-		if strings.HasPrefix(kv, "HOME=") {
-			return strings.TrimPrefix(kv, "HOME=") == want
-		}
-	}
-	return false
+	return filepath.Clean(p)
 }
 
 // stateHomeRoot is the HOME a daemon serving THIS state directory runs
-// with: the directory that contains .config/minion. Comparison must be
-// against that, never the calling process's own HOME, or a Minion serving
-// a different installation entirely would be mistaken for our owner (and
-// unit tests would see unrelated daemons).
+// with: the directory that contains .config/minion. Paths are normalized,
+// so a daemon whose HOME carries a trailing slash is still recognised
+// (reviewer: raw comparison missed it and repair erased a live schedule).
 func stateHomeRoot() string {
-	// DaemonLockPath is <home>/.config/minion/daemon.lock.
 	cfgDir := filepath.Dir(DaemonLockPath)
-	return filepath.Dir(filepath.Dir(cfgDir))
+	return filepath.Clean(filepath.Dir(filepath.Dir(cfgDir)))
 }
 
-// liveMinionServesHome reports whether ANY Minion process is serving this
-// home right now, discovered by scanning /proc rather than trusting
-// artifacts. It separates "a dead generation left an ack and a lock file"
-// (safe to clear before a boot) from "an older daemon that writes no record
-// is serving invisibly" (never clear).
-func liveMinionServesHome() bool {
+// classifyForHome inspects pid: does it belong to this home, and is it a
+// serving scheduler or a client? A process running with a different HOME is
+// never ours, whatever its binary is called.
+func classifyForHome(pid int) (ProcessRole, bool) {
+	if pid <= 0 || pid == os.Getpid() {
+		return RoleUnknown, false
+	}
+	want := normalizeHomePath(stateHomeRoot())
+	if want == "" {
+		return RoleUnknown, false
+	}
+	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		// Cannot tell whose process this is. If it even looks like a
+		// Minion, that is NOT evidence of absence: report an ours-but-
+		// unknown process so destructive decisions stay blocked.
+		if exe, eerr := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); eerr == nil &&
+			strings.Contains(strings.ToLower(filepath.Base(exe)), "minion") {
+			return RoleUnknown, true
+		}
+		return RoleUnknown, false
+	}
+	home := ""
+	for _, kv := range strings.Split(string(env), "\x00") {
+		if strings.HasPrefix(kv, "HOME=") {
+			home = strings.TrimPrefix(kv, "HOME=")
+			break
+		}
+	}
+	if normalizeHomePath(home) != want {
+		return RoleUnknown, false
+	}
+	cmdline, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if cerr != nil || len(cmdline) == 0 {
+		return RoleUnknown, true
+	}
+	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+	for _, a := range args[1:] {
+		if a == "daemon" || a == "serve" {
+			return RoleServer, true
+		}
+		if a == "run" {
+			// `run` is BOTH the one-shot launcher (a client that boots a
+			// detached child and exits) and the serving daemon child.
+			// The child is invoked bare (`minion run`, env-marked in this
+			// build; also every older release), while a launcher always
+			// names at least one schedule file (`minion run example`).
+			// Counting the launcher made every boot see its own parent
+			// as an owner (reviewer: ui-cli); ignoring bare `run` made a
+			// live legacy daemon invisible (reviewer: legacy-lost).
+			if strings.Contains(string(env), "MINION_DAEMON_SPAWNED=1") || len(args) == 2 {
+				return RoleServer, true
+			}
+			continue
+		}
+	}
+	return RoleClient, true
+}
+
+// HomeScanResult is the outcome of looking for servers of this home.
+type HomeScanResult int
+
+const (
+	// HomeScanInconclusive: at least one process serving this home exists
+	// that could not be classified. Absence of proof is not proof of
+	// absence — no destructive decision may rest on this.
+	HomeScanInconclusive HomeScanResult = iota
+	HomeScanNoServer
+	HomeScanServer
+)
+
+// scanHomeServers looks for serving schedulers of THIS home in /proc.
+func scanHomeServers() HomeScanResult {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return false
+		return HomeScanInconclusive
 	}
+	result := HomeScanNoServer
 	self := os.Getpid()
 	for _, e := range entries {
 		pid, perr := strconv.Atoi(e.Name())
-		if perr != nil || pid == self {
+		if perr != nil || pid == self || pid == os.Getppid() {
 			continue
 		}
-		if minionServesHome(pid) {
-			return true
+		role, ours := classifyForHome(pid)
+		if !ours {
+			continue
 		}
+		if role == RoleServer {
+			return HomeScanServer
+		}
+		result = HomeScanInconclusive
 	}
-	return false
+	return result
+}
+
+// minionServesHome reports whether pid is a serving scheduler for THIS
+// state directory: same home AND a serving subcommand, never merely a
+// process named `minion`.
+func minionServesHome(pid int) bool {
+	role, ours := classifyForHome(pid)
+	return ours && role == RoleServer
+}
+
+// liveMinionServesHome reports whether a serving scheduler for this home is
+// alive. Clients (an open TUI, a one-shot CLI) do not count.
+func liveMinionServesHome() bool {
+	return scanHomeServers() == HomeScanServer
 }
 
 // VerifiedDeadState narrows the daemon probe to the ONLY classification
@@ -474,8 +579,17 @@ func VerifiedDeadState() DaemonProbe {
 	// generation's remains — but ONLY while no Minion process is serving
 	// this home. Live-process evidence outranks artifacts; a bare
 	// directory (no artifacts at all) stays Uncertain.
-	if !PIDFilePresent() && (AckPresent() || lockFileExists()) && !liveMinionServesHome() {
-		return DaemonProbeConfirmedDead
+	if !PIDFilePresent() && (AckPresent() || lockFileExists()) {
+		switch scanHomeServers() {
+		case HomeScanNoServer:
+			// Artifacts with a conclusive absence of any server for
+			// this home: a dead generation's remains, safe to clear.
+			return DaemonProbeConfirmedDead
+		case HomeScanServer:
+			// A serving scheduler exists: never destructive.
+		case HomeScanInconclusive:
+			// Cannot prove absence: never destructive.
+		}
 	}
 	return DaemonProbeUncertain
 }
@@ -542,5 +656,5 @@ func DaemonRunning() bool {
 	// directory. Gated on the record being ABSENT: a present (even stale)
 	// record is the probe's business, and scanning /proc on every poll of
 	// the claim window is not free.
-	return !PIDFilePresent() && liveMinionServesHome()
+	return !PIDFilePresent() && scanHomeServers() == HomeScanServer
 }

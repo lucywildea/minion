@@ -244,10 +244,9 @@ func (m *model) tuiToggle(filename string) {
 			waitOutDeclaredShutdown()
 			retrying := false
 			m.lockedTransition(func() {
-				if config.DaemonDying() {
-					retrying = true // drain still finishing; loop and wait again
-					return
-				}
+				// Death first: a historical shutting-down ack must never
+				// veto the next activation (reviewer: the last schedule
+				// could not be turned back on).
 				if config.VerifiedDeadState() == config.DaemonProbeConfirmedDead {
 					if !m.reconcileBeforeTransition() {
 						if rerr := m.db.SetMinionStatus(filename, currentState); rerr != nil {
@@ -264,6 +263,10 @@ func (m *model) tuiToggle(filename string) {
 						activated = true
 						return
 					}
+				}
+				if config.DaemonDying() {
+					retrying = true // a live generation is still draining; wait outside and retry
+					return
 				}
 				m.upCount++
 				if !m.tuiEnsureScheduler() {

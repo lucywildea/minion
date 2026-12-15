@@ -127,24 +127,37 @@ Usage:
 		// is dying; adopting it (or booting alongside it) strands whatever
 		// lands in between. Wait for the pending exit to land.
 		if config.DaemonDying() {
-			deadline := time.Now().Add(3 * time.Second)
-			for config.DaemonLockHeld() && time.Now().Before(deadline) {
-				time.Sleep(50 * time.Millisecond)
+			// NEVER wait while holding the scheduler fence: the exiting
+			// daemon's own cleanup takes that same fence, and holding it
+			// makes that cleanup fail silently — the successor then
+			// loads rows the dead generation was supposed to clear,
+			// reviving schedules nobody re-enabled (reviewer's
+			// foreground-plus-UI case). Release, wait, reacquire, and
+			// re-reconcile against the truth that followed the drain.
+			if fence != nil {
+				_ = fence.Close()
+				fence = nil
 			}
-			if config.DaemonLockHeld() && config.DaemonDying() {
-				// Still inside its shutdown drain (an active job, say).
-				// A dying master never ticks again: flags written for it
-				// to adopt — or a boot beside it — are stranded. Give the
-				// DECLARED shutdown a longer, still-bounded window and
-				// only then decide against the truth that follows it.
-				drainDeadline := time.Now().Add(45 * time.Second)
-				for config.DaemonLockHeld() && time.Now().Before(drainDeadline) {
-					time.Sleep(100 * time.Millisecond)
-				}
-				if config.DaemonLockHeld() {
-					fmt.Fprintln(os.Stderr, "Warning: the scheduler is shutting down but has not exited; nothing was scheduled. Retry once it exits.")
-					os.Exit(1)
-				}
+			drainDeadline := time.Now().Add(45 * time.Second)
+			for config.DaemonLockHeld() && time.Now().Before(drainDeadline) {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if config.DaemonLockHeld() {
+				fmt.Fprintln(os.Stderr, "Warning: the scheduler is shutting down but has not exited; nothing was scheduled. Retry once it exits.")
+				os.Exit(1)
+			}
+			f2, lerr := config.LockSchedulerFile()
+			if lerr != nil {
+				fmt.Fprintln(os.Stderr, "Warning: scheduler lock unavailable; declining to schedule (coordination is impossible).")
+				os.Exit(1)
+			}
+			fence = f2
+			if reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
+				fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); nothing was scheduled. Use `minion up` to re-schedule.\n", rerr)
+				os.Exit(1)
+			} else if reverted > 0 {
+				fmt.Fprintln(os.Stderr,
+					fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
 			}
 		}
 
@@ -224,7 +237,7 @@ Usage:
 				}
 
 				prior := dbStore.GetMinionStatus(m.Filename)
-				if err := dbStore.SetMinionStatus(m.Filename, true); err != nil {
+				if err := dbStore.SetMinionStatusOwned(m.Filename, true, os.Getpid()); err != nil {
 					fmt.Printf("Error starting %s: %v\n", m.Name, err)
 					continue
 				}
@@ -238,6 +251,25 @@ Usage:
 					display string
 				}{m.Filename, prior, displayName})
 			}
+		}
+
+		// One rollback path for every failure AFTER rows were written:
+		// flip every touched row Down, report any rollback write that
+		// itself fails, and exit nonzero. A partial rollback that hides
+		// its own errors leaves a phantom Up with no scheduler
+		// (reviewer: repair-failure path bypassed compensation).
+		rollback := func(reason string) {
+			var failed []string
+			for _, t := range touched {
+				if err := dbStore.SetMinionStatus(t.name, false); err != nil {
+					failed = append(failed, t.name)
+				}
+			}
+			if len(failed) > 0 {
+				fmt.Fprintf(os.Stderr, "Warning: rollback could not record Down for %s; those rows may still show Up — run `minion list` to repair.\n", strings.Join(failed, ", "))
+			}
+			fmt.Fprintln(os.Stderr, reason)
+			os.Exit(1)
 		}
 
 		if startedCount == 0 {
@@ -256,18 +288,31 @@ Usage:
 		// the owner is alive" would be a phantom. Wait out its bounded
 		// drain, then decide against the truth that follows it.
 		if config.DaemonOwnerProven() && config.DaemonDying() {
+			// Same discipline as above: the drain may only be waited out
+			// with the fence RELEASED, or the exiting generation's own
+			// cleanup (which takes this same fence) fails silently and
+			// its rows survive into our successor's boot.
+			if fence != nil {
+				_ = fence.Close()
+				fence = nil
+			}
 			drainDeadline := time.Now().Add(45 * time.Second)
 			for config.DaemonLockHeld() && time.Now().Before(drainDeadline) {
 				time.Sleep(100 * time.Millisecond)
 			}
 			if config.DaemonLockHeld() {
-				// The flags were written before this decision: leaving
-				// them Up with no scheduler would be a phantom. Compensate.
-				for _, t := range touched {
-					_ = dbStore.SetMinionStatus(t.name, false)
-				}
-				fmt.Fprintln(os.Stderr, "Warning: the scheduler is shutting down but has not exited; nothing was scheduled. Retry once it exits.")
-				os.Exit(1)
+				rollback("Warning: the scheduler is shutting down but has not exited; nothing was scheduled. Retry once it exits.")
+			}
+			f2, lerr := config.LockSchedulerFile()
+			if lerr != nil {
+				rollback("Warning: scheduler lock unavailable; nothing was scheduled.")
+			}
+			fence = f2
+			if reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
+				rollback(fmt.Sprintf("Scheduler state could not be repaired (%v); nothing was scheduled. Use `minion up` to re-schedule.", rerr))
+			} else if reverted > 0 {
+				fmt.Fprintln(os.Stderr,
+					fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", reverted))
 			}
 		}
 
@@ -282,43 +327,40 @@ Usage:
 			beforeActive, _ := dbStore.GetActiveMinions()
 			reverted, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState)
 			if rerr != nil {
-				fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); nothing was scheduled. Use `minion up` to re-schedule.\n", rerr)
-				os.Exit(1)
+				rollback(fmt.Sprintf("Scheduler state could not be repaired (%v); nothing was scheduled. Use `minion up` to re-schedule.", rerr))
 			}
-			if reverted > 0 {
-				// Only rows OUTSIDE this invocation's own intent belong
-				// in the user notice: revert+re-assert of the touched
-				// rows is internal (the same flip was already reported
-				// by the earlier reconcile when it applied).
-				afterActive, _ := dbStore.GetActiveMinions()
-				touchedName := map[string]bool{}
-				for _, t := range touched {
-					touchedName[t.name] = true
+			// Only rows OUTSIDE this invocation's own intent belong in
+			// the user notice: the reconcile above legitimately flipped
+			// the dead generation's rows (and, unavoidably, ours — the
+			// Up row we just wrote belongs to no living owner yet).
+			afterActive, _ := dbStore.GetActiveMinions()
+			touchedName := map[string]bool{}
+			for _, t := range touched {
+				touchedName[t.name] = true
+			}
+			foreign := 0
+			for name, was := range beforeActive {
+				if was && !afterActive[name] && !touchedName[name] {
+					foreign++
 				}
-				foreign := 0
-				for name, was := range beforeActive {
-					if was && !afterActive[name] && !touchedName[name] {
-						foreign++
-					}
-				}
-				if foreign > 0 {
-					fmt.Fprintln(os.Stderr,
-						fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", foreign))
-				}
-				// Re-assertion must be ALL-OR-NOTHING from the caller's
-				// point of view: a partial failure that exits 1 while
-				// earlier rows stay Up is a phantom fleet (reviewer's
-				// `up all` trigger case). Compensate every touched row
-				// back Down before failing.
-				for _, t := range touched {
-					if err := dbStore.SetMinionStatus(t.name, true); err != nil {
-						fmt.Printf("Error starting %s: %v\n", t.name, err)
-						for _, u := range touched {
-							_ = dbStore.SetMinionStatus(u.name, false)
-						}
-						fmt.Println("Nothing was scheduled.")
-						os.Exit(1)
-					}
+			}
+			if foreign > 0 {
+				fmt.Fprintln(os.Stderr,
+					fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", foreign))
+			}
+			_ = reverted
+			// Re-assertion must be UNCONDITIONAL and ALL-OR-NOTHING: the
+			// drain wait may have reconciled (flipping our own fresh
+			// rows Down together with the dead generation's), so a
+			// re-assert gated on "did the last reconcile change
+			// anything" silently boots an empty fleet and the daemon
+			// idle-exits on top of a user-visible "is Up"
+			// (reviewer: write-term). Compensate every touched row back
+			// Down before failing.
+			for _, t := range touched {
+				if err := dbStore.SetMinionStatusOwned(t.name, true, os.Getpid()); err != nil {
+					fmt.Printf("Error starting %s: %v\n", t.name, err)
+					rollback("Nothing was scheduled.")
 				}
 			}
 			outcome := runDetached(fence)

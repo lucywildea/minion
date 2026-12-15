@@ -267,11 +267,15 @@ func killDaemon() {
 		return
 	}
 
-	// Wait for process to actually exit
-	for {
-		if err := process.Signal(syscall.Signal(0)); err != nil {
+	// Wait for process to actually exit — bounded and zombie-aware, the
+	// same discipline killDaemonTarget uses: signal 0 answers success for
+	// an unreaped zombie, which blocked `down` indefinitely (reviewer's
+	// down_wait case: 32 s stuck at state Z).
+	waitDeadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if config.ProbeProcessPID(process.Pid) == config.DaemonProbeConfirmedDead {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 }

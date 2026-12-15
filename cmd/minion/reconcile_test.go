@@ -1,6 +1,7 @@
 package minion
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -167,20 +168,27 @@ func TestClearOwnFleetOnExitFlipsSchedulesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitStore: %v", err)
 	}
+	// a.yaml and b.yaml are THIS generation's rows (owned by our pid); the
+	// successor.yaml row belongs to a different, still-live writer and must
+	// survive our exit cleanup untouched (reviewer: write-term).
 	for _, name := range []string{"a.yaml", "b.yaml"} {
-		if serr := seed.SetMinionStatus(name, true); serr != nil {
-			t.Fatalf("SetMinionStatus: %v", serr)
+		if serr := seed.SetMinionStatusOwned(name, true, os.Getpid()); serr != nil {
+			t.Fatalf("SetMinionStatusOwned: %v", serr)
 		}
+	}
+	if serr := seed.SetMinionStatusOwned("successor.yaml", true, os.Getpid()+1); serr != nil {
+		t.Fatalf("SetMinionStatusOwned(successor): %v", serr)
 	}
 	if qerr := seed.QueueRun("c.yaml"); qerr != nil {
 		t.Fatalf("QueueRun: %v", qerr)
 	}
 	seed.Close()
 
-	prevDB, prevLock := config.DBPath, config.DaemonLockPath
+	prevDB, prevDaemon, prevSched := config.DBPath, config.DaemonLockPath, config.SchedLockPath
 	config.DBPath = dbPath
 	config.DaemonLockPath = filepath.Join(dir, "daemon.lock")
-	t.Cleanup(func() { config.DBPath, config.DaemonLockPath = prevDB, prevLock })
+	config.SchedLockPath = filepath.Join(dir, "sched.lock")
+	t.Cleanup(func() { config.DBPath, config.DaemonLockPath, config.SchedLockPath = prevDB, prevDaemon, prevSched })
 
 	clearOwnFleetOnExit()
 
@@ -193,6 +201,9 @@ func TestClearOwnFleetOnExitFlipsSchedulesOnly(t *testing.T) {
 		if check.GetMinionStatus(name) {
 			t.Fatalf("%s still Up after orderly exit", name)
 		}
+	}
+	if !check.GetMinionStatus("successor.yaml") {
+		t.Fatalf("successor.yaml was wiped by the outgoing generation's exit cleanup")
 	}
 	queued, err := check.GetRunQueue()
 	if err != nil {

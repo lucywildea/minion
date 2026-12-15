@@ -467,7 +467,10 @@ func runDetached(fence *os.File) bootOutcome {
 				// it (reviewer: acked child with SIGTERM pending was
 				// accepted as ready). A genuine idle-exit race is
 				// already handled by the done-marker branch above.
-				if config.DaemonDying() {
+				if config.TerminationPendingFor(childPid) || ackShuttingDownFor(childPid) {
+					// The child WE spawned has a SIGTERM/SIGINT already
+					// queued (or declared its death): it will never tick.
+					// Ask the child itself, never a mutable PID file.
 					select {
 					case <-childExit:
 					case <-time.After(2 * time.Second):
@@ -492,7 +495,7 @@ func runDetached(fence *os.File) bootOutcome {
 				// ownership evidence — a dead holder released it at the
 				// kernel's hand (flock) or the kernel destroyed the
 				// mutex. Ack + still-held lock = the child is serving.
-				if config.DaemonLockHeld() && !config.DaemonDying() {
+				if config.DaemonLockHeld() && !config.TerminationPendingFor(childPid) && !ackShuttingDownFor(childPid) {
 					return bootOK
 				}
 				// Lock gone: either the child died, or it is in the
@@ -546,6 +549,23 @@ func runDetached(fence *os.File) bootOutcome {
 // exits classified from the daemon's own log, then everything else is a
 // failed boot. Exit 6 — a spawned child stopped by a signal before it
 // could serve — deliberately lands in the failure branch.
+// ackShuttingDownFor reports that the boot ack names childPid with the
+// shutting-down marker: the child has declared its death in writing.
+func ackShuttingDownFor(childPid int) bool {
+	b, err := os.ReadFile(config.AckPath)
+	if err != nil {
+		return false
+	}
+	f := strings.Fields(string(b))
+	if len(f) < 2 {
+		return false
+	}
+	if f[0] != strconv.Itoa(childPid) {
+		return false
+	}
+	return f[len(f)-1] == "shutting-down"
+}
+
 func classifyChildExit(code int, owned bool, logStart int64) bootOutcome {
 	// The child is definitely gone. Classify by evidence:
 	//   - exit 3 with no owned ack: refusal because a PROVEN live
@@ -883,24 +903,27 @@ func queueMinionRun(filename string) {
 		// the decision is taken against the truth that follows it.
 		healthyDeadline := time.Now().Add(5 * time.Second)
 		deadline := healthyDeadline
+		// The drain budget is fixed ONCE, as an absolute deadline. Extending
+		// it on every poll made "45 seconds" unbounded (reviewer: a caller
+		// waited 120 s and then mistook row expiry for a claim).
+		var drainDeadline time.Time
 		for time.Now().Before(deadline) {
 			time.Sleep(50 * time.Millisecond)
-			if q, qerr := dbStore.GetRunQueue(); qerr == nil {
-				claimed := true
-				for _, f := range q {
-					if f == m.Filename {
-						claimed = false
-						break
-					}
-				}
-				if claimed {
-					return // a scheduler took it: real handoff
-				}
+			// Non-destructive: GetRunQueue PURGES stale rows, so polling
+			// with it let expiry masquerade as a claim.
+			present, fresh, qerr := dbStore.RunQueueState(m.Filename)
+			if qerr == nil && !present {
+				// Gone within its freshness window: a scheduler claimed it.
+				return
 			}
-			if config.DaemonDying() {
-				extended := time.Now().Add(45 * time.Second)
-				if extended.After(deadline) {
-					deadline = extended
+			if qerr == nil && !fresh {
+				fmt.Fprintln(os.Stderr, "The queued run expired before any scheduler claimed it; nothing was executed. Retry once a scheduler is running.")
+				os.Exit(1)
+			}
+			if config.DaemonDying() && drainDeadline.IsZero() {
+				drainDeadline = time.Now().Add(45 * time.Second)
+				if drainDeadline.After(deadline) {
+					deadline = drainDeadline
 				}
 			}
 			if !isDaemonRunning() {
@@ -911,15 +934,16 @@ func queueMinionRun(filename string) {
 		// NON-dying owner may be trusted to claim it next tick; anything
 		// else falls through to the boot path below, and an unclaimed
 		// item with no owner is a failure, never a success.
-		if q, qerr := dbStore.GetRunQueue(); qerr == nil {
-			for _, f := range q {
-				if f == m.Filename {
-					if config.DaemonOwnerProven() && !config.DaemonDying() {
-						return // healthy owner will claim it
-					}
-					break
-				}
-			}
+		present, fresh, qerr := dbStore.RunQueueState(m.Filename)
+		if qerr == nil && !present {
+			return // claimed during the final sample
+		}
+		if qerr == nil && !fresh {
+			fmt.Fprintln(os.Stderr, "The queued run expired before any scheduler claimed it; nothing was executed. Retry once a scheduler is running.")
+			os.Exit(1)
+		}
+		if qerr == nil && present && config.DaemonOwnerProven() && !config.DaemonDying() {
+			return // healthy owner will claim it next tick
 		}
 	}
 
@@ -927,8 +951,11 @@ func queueMinionRun(filename string) {
 		// Re-acquire the fence for the boot transition only.
 		fence2, ok2, err2 := acquireSchedulerFenceBounded(5 * time.Second)
 		if err2 != nil || !ok2 {
-			fmt.Fprintln(os.Stderr, "Warning: scheduler lock busy; the queued run stays queued for the next scheduler.")
-			return
+			// The row is durable, but this invocation did not execute it
+			// and did not hand it off: exit nonzero (reviewer: bare
+			// returns reported success with the item still queued).
+			fmt.Fprintln(os.Stderr, "Warning: scheduler lock busy; the queued run stays queued for the next scheduler. Nothing was executed.")
+			os.Exit(1)
 		}
 		fence = fence2
 		// The owner may have died AFTER the first in-fence reconcile —
@@ -940,8 +967,8 @@ func queueMinionRun(filename string) {
 		// exits clear their own rows, so only a provably dead record —
 		// never the mere existence of artifacts — authorizes a clear.
 		if _, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
-			fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); refusing to boot. Use `minion up` to re-schedule.\n", rerr)
-			return
+			fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); refusing to boot. The queued run stays queued for the next scheduler.\n", rerr)
+			os.Exit(1)
 		}
 		switch runDetached(fence) {
 		case bootOK:
@@ -1224,6 +1251,7 @@ func runDaemon() {
 // with no process left to serve them, no schedule can be Up. Runs under a
 // BOUNDED scheduler fence (never blocks an exit on a stuck fence) and is
 // best-effort: a failure here changes nothing about the exit itself.
+
 func clearOwnFleetOnExit() {
 	unlock, acquired, err := config.TryLockScheduler()
 	if err != nil || !acquired {
@@ -1235,11 +1263,14 @@ func clearOwnFleetOnExit() {
 		return
 	}
 	defer dbStore.Close()
-	if active, aerr := dbStore.GetActiveMinions(); aerr == nil {
-		for name, isActive := range active {
-			if isActive {
-				_ = dbStore.SetMinionStatus(name, false)
-			}
+	// Clear ONLY the rows this generation adopted. A successor activated
+	// while we drained already wrote its own row (owned by the activating
+	// CLI) and may already be booting; wiping every active row here killed
+	// work the successor had told the user was scheduled (reviewer:
+	// write-term).
+	if owned, aerr := dbStore.GetOwnedActiveMinions(os.Getpid()); aerr == nil {
+		for _, name := range owned {
+			_ = dbStore.SetMinionStatus(name, false)
 		}
 	}
 	_ = dbStore.ClearActiveJobs()
@@ -1260,6 +1291,15 @@ func syncFleet(ctx context.Context, dbStore *store.Store, c *cron.Cron, schedule
 		if dbStore.GetMinionStatus(m.Filename) {
 			desired[m.Filename] = m
 		}
+	}
+	// Adopt the rows we serve: from now on THIS generation is the one
+	// responsible for clearing them when it exits.
+	if len(desired) > 0 {
+		names := make([]string, 0, len(desired))
+		for name := range desired {
+			names = append(names, name)
+		}
+		_ = dbStore.AdoptMinions(os.Getpid(), names)
 	}
 
 	// 1. Remove jobs that are no longer desired or got disabled

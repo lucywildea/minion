@@ -461,6 +461,19 @@ func runDetached(fence *os.File) bootOutcome {
 			grade, definitive := config.ProbeProcessPIDGrade(childPid)
 			switch {
 			case grade == config.DaemonProbeAlive && definitive:
+				// Liveness is not readiness when the child has ALREADY
+				// declared (or been handed) its death: it will never
+				// tick, and reporting Up strands everything queued for
+				// it (reviewer: acked child with SIGTERM pending was
+				// accepted as ready). A genuine idle-exit race is
+				// already handled by the done-marker branch above.
+				if config.DaemonDying() {
+					select {
+					case <-childExit:
+					case <-time.After(2 * time.Second):
+					}
+					return bootFailed
+				}
 				return bootOK
 			case grade == config.DaemonProbeConfirmedDead:
 				// Acked and now provably dead: the child initialized,
@@ -479,7 +492,7 @@ func runDetached(fence *os.File) bootOutcome {
 				// ownership evidence — a dead holder released it at the
 				// kernel's hand (flock) or the kernel destroyed the
 				// mutex. Ack + still-held lock = the child is serving.
-				if config.DaemonLockHeld() {
+				if config.DaemonLockHeld() && !config.DaemonDying() {
 					return bootOK
 				}
 				// Lock gone: either the child died, or it is in the
@@ -623,10 +636,15 @@ func idleExitIfStillEmpty(dbStore *store.Store, pidRecord, bootToken string) boo
 	}
 	defer unlock()
 
-	activeJobs, _ := dbStore.GetActiveJobs()
-	activeMinions, _ := dbStore.GetActiveMinions()
-	chainCount, _ := dbStore.GetChainDataCount()
-	queued, _ := dbStore.GetRunQueue()
+	activeJobs, jerr := dbStore.GetActiveJobs()
+	activeMinions, merr := dbStore.GetActiveMinions()
+	chainCount, cerr := dbStore.GetChainDataCount()
+	queued, qerr := dbStore.GetRunQueue()
+	if jerr != nil || merr != nil || cerr != nil || qerr != nil {
+		// Unknown state is not an empty fleet: never retire on a read
+		// failure (reviewer: these errors were discarded).
+		return false
+	}
 	if len(activeJobs) != 0 || len(activeMinions) != 0 || chainCount != 0 || len(queued) != 0 {
 		return false
 	}
@@ -858,16 +876,13 @@ func queueMinionRun(filename string) {
 	}
 
 	if isDaemonRunning() {
-		// A declared shutdown will never tick again: the 5s window is
-		// correct for a healthy-but-slow scheduler, but a dying one
-		// needs the wait to last until its drain releases the lock, or
-		// the queued run is stranded. Bounded by the same drain budget
-		// the `up` path uses.
-		claimWindow := 5 * time.Second
-		if config.DaemonDying() {
-			claimWindow = 45 * time.Second
-		}
-		deadline := time.Now().Add(claimWindow)
+		// Eligibility is re-evaluated on EVERY iteration: a shutdown can
+		// be declared after this window starts (reviewer's late-term
+		// case). A healthy-but-slow scheduler gets 5s; once ANY declared
+		// shutdown is observed, the window extends to the drain budget so
+		// the decision is taken against the truth that follows it.
+		healthyDeadline := time.Now().Add(5 * time.Second)
+		deadline := healthyDeadline
 		for time.Now().Before(deadline) {
 			time.Sleep(50 * time.Millisecond)
 			if q, qerr := dbStore.GetRunQueue(); qerr == nil {
@@ -879,11 +894,31 @@ func queueMinionRun(filename string) {
 					}
 				}
 				if claimed {
-					return
+					return // a scheduler took it: real handoff
+				}
+			}
+			if config.DaemonDying() {
+				extended := time.Now().Add(45 * time.Second)
+				if extended.After(deadline) {
+					deadline = extended
 				}
 			}
 			if !isDaemonRunning() {
 				break
+			}
+		}
+		// Still ours? Then no serving scheduler took it. Only a live,
+		// NON-dying owner may be trusted to claim it next tick; anything
+		// else falls through to the boot path below, and an unclaimed
+		// item with no owner is a failure, never a success.
+		if q, qerr := dbStore.GetRunQueue(); qerr == nil {
+			for _, f := range q {
+				if f == m.Filename {
+					if config.DaemonOwnerProven() && !config.DaemonDying() {
+						return // healthy owner will claim it
+					}
+					break
+				}
 			}
 		}
 	}
@@ -901,17 +936,10 @@ func queueMinionRun(filename string) {
 		// claim window. A fresh boot loads every Up flag it finds; any
 		// stale row must be flipped Down under THIS fence first, so the
 		// new master registers only the intent this invocation carries.
-		// Boot paths may also clear on the narrower evidence that a
-		// previous generation of OUR scheduler is gone (see
-		// DaemonGenerationGoneForBoot): a read must never act on that,
-		// but a boot that would resurrect every stale row must.
-		bootDead := func() config.DaemonProbe {
-			if config.DaemonGenerationGoneForBoot() {
-				return config.DaemonProbeConfirmedDead
-			}
-			return config.VerifiedDeadState()
-		}
-		if _, rerr := reconcileStaleSchedules(dbStore, bootDead); rerr != nil {
+		// One policy for every launcher: VerifiedDeadState. Orderly
+		// exits clear their own rows, so only a provably dead record —
+		// never the mere existence of artifacts — authorizes a clear.
+		if _, rerr := reconcileStaleSchedules(dbStore, config.VerifiedDeadState); rerr != nil {
 			fmt.Fprintf(os.Stderr, "Scheduler state could not be repaired (%v); refusing to boot. Use `minion up` to re-schedule.\n", rerr)
 			return
 		}
@@ -926,6 +954,12 @@ func queueMinionRun(filename string) {
 			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup. The queued run stays queued and will execute on the next successful start."))
 			os.Exit(1)
 		}
+	} else {
+		// A scheduler is running but did NOT claim our item within the
+		// window (only possible for a dying one that outlived its drain
+		// budget). Reporting success would be a phantom: fail explicitly.
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("A shutting-down scheduler did not take the queued run; it stays queued. Retry once the scheduler exits."))
+		os.Exit(1)
 	}
 }
 
@@ -1166,6 +1200,12 @@ func runDaemon() {
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
+			// No scheduler will serve this directory after this exit:
+			// leave generation-bound evidence by CLEARING OUR OWN ROWS
+			// under the scheduler fence (reviewer: orderly exit must not
+			// leave "Up" rows that only a heuristic could ever explain).
+			// Read-only commands never need to infer anything later.
+			clearOwnFleetOnExit()
 			// A spawned child stopped by a signal did NOT idle out: its
 			// exit must never be classified as a clean empty-fleet
 			// completion. "Starting" followed by "Shutting down" in the
@@ -1178,6 +1218,31 @@ func runDaemon() {
 			return
 		}
 	}
+}
+
+// clearOwnFleetOnExit records the truth a dying scheduler leaves behind:
+// with no process left to serve them, no schedule can be Up. Runs under a
+// BOUNDED scheduler fence (never blocks an exit on a stuck fence) and is
+// best-effort: a failure here changes nothing about the exit itself.
+func clearOwnFleetOnExit() {
+	unlock, acquired, err := config.TryLockScheduler()
+	if err != nil || !acquired {
+		return
+	}
+	defer unlock()
+	dbStore, derr := store.InitStore(config.DBPath)
+	if derr != nil {
+		return
+	}
+	defer dbStore.Close()
+	if active, aerr := dbStore.GetActiveMinions(); aerr == nil {
+		for name, isActive := range active {
+			if isActive {
+				_ = dbStore.SetMinionStatus(name, false)
+			}
+		}
+	}
+	_ = dbStore.ClearActiveJobs()
 }
 
 func syncFleet(ctx context.Context, dbStore *store.Store, c *cron.Cron, scheduledJobs map[string]cron.EntryID, activeCancels *sync.Map) {

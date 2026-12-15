@@ -261,6 +261,11 @@ Usage:
 				time.Sleep(100 * time.Millisecond)
 			}
 			if config.DaemonLockHeld() {
+				// The flags were written before this decision: leaving
+				// them Up with no scheduler would be a phantom. Compensate.
+				for _, t := range touched {
+					_ = dbStore.SetMinionStatus(t.name, false)
+				}
 				fmt.Fprintln(os.Stderr, "Warning: the scheduler is shutting down but has not exited; nothing was scheduled. Retry once it exits.")
 				os.Exit(1)
 			}
@@ -300,9 +305,17 @@ Usage:
 					fmt.Fprintln(os.Stderr,
 						fmt.Sprintf("Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.", foreign))
 				}
+				// Re-assertion must be ALL-OR-NOTHING from the caller's
+				// point of view: a partial failure that exits 1 while
+				// earlier rows stay Up is a phantom fleet (reviewer's
+				// `up all` trigger case). Compensate every touched row
+				// back Down before failing.
 				for _, t := range touched {
 					if err := dbStore.SetMinionStatus(t.name, true); err != nil {
 						fmt.Printf("Error starting %s: %v\n", t.name, err)
+						for _, u := range touched {
+							_ = dbStore.SetMinionStatus(u.name, false)
+						}
 						fmt.Println("Nothing was scheduled.")
 						os.Exit(1)
 					}

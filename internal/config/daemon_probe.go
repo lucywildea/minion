@@ -335,6 +335,9 @@ func DaemonOwnerProven() bool {
 		return false
 	}
 	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return false
+	}
 	// A pid-only record (no boot time) cannot bind identity by itself:
 	// any live pid answers "alive" (reviewer's bare-reused case — the
 	// record named an unrelated live process). Accept it only when that
@@ -346,39 +349,10 @@ func DaemonOwnerProven() bool {
 		return false
 	}
 	if len(fields) < 2 {
-		return processLooksLikeMinion(pid)
+		return minionServesHome(pid)
 	}
 	grade, definitive := ProbeProcessPIDGrade(pid)
 	return grade == DaemonProbeAlive && definitive
-}
-
-// processLooksLikeMinion reports whether the live process's executable is
-// recognizably a Minion binary. Used ONLY to vet pid-only legacy records,
-// whose format cannot bind identity: adopting an unrelated live process
-// would silently strand every flag written for it.
-func processLooksLikeMinion(pid int) bool {
-	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	if err != nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(filepath.Base(exe)), "minion")
-}
-
-// DaemonGenerationGoneForBoot reports evidence that a previous generation
-// of OUR scheduler is gone — sufficient to clear its state immediately
-// BEFORE SPAWNING a scheduler (never for read-only commands: a live
-// legacy daemon can share such a directory invisibly, so reads stay
-// conservative). True when the recorded process is provably dead, or when
-// no record exists but our daemon-only artifacts (the lifetime lock and a
-// boot handshake) prove a dead generation once served here.
-func DaemonGenerationGoneForBoot() bool {
-	if VerifiedDeadState() == DaemonProbeConfirmedDead {
-		return true
-	}
-	if PIDFilePresent() {
-		return false
-	}
-	return AckPresent() && lockFileExists()
 }
 
 // DaemonShutdownIntent reports that the recorded daemon has DECLARED its
@@ -410,43 +384,98 @@ func DaemonVerifiedDead() bool {
 	return !DaemonLockHeld() && ProbeDaemonState() == DaemonProbeConfirmedDead
 }
 
+// minionServesHome reports whether pid is a Minion process whose HOME is
+// THIS home: a pid-only record must bind to the state directory we actually
+// coordinate (reviewer's wrong-home case: a real Minion from a different
+// HOME must never be adopted as our owner). Binary NAME alone is not
+// ownership; the served home is.
+func minionServesHome(pid int) bool {
+	if pid <= 0 || pid == os.Getpid() {
+		return false
+	}
+	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return false
+	}
+	if !strings.Contains(strings.ToLower(filepath.Base(exe)), "minion") {
+		return false
+	}
+	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		return false
+	}
+	want := stateHomeRoot()
+	if want == "" {
+		return false
+	}
+	for _, kv := range strings.Split(string(env), "\x00") {
+		if strings.HasPrefix(kv, "HOME=") {
+			return strings.TrimPrefix(kv, "HOME=") == want
+		}
+	}
+	return false
+}
+
+// stateHomeRoot is the HOME a daemon serving THIS state directory runs
+// with: the directory that contains .config/minion. Comparison must be
+// against that, never the calling process's own HOME, or a Minion serving
+// a different installation entirely would be mistaken for our owner (and
+// unit tests would see unrelated daemons).
+func stateHomeRoot() string {
+	// DaemonLockPath is <home>/.config/minion/daemon.lock.
+	cfgDir := filepath.Dir(DaemonLockPath)
+	return filepath.Dir(filepath.Dir(cfgDir))
+}
+
+// liveMinionServesHome reports whether ANY Minion process is serving this
+// home right now, discovered by scanning /proc rather than trusting
+// artifacts. It separates "a dead generation left an ack and a lock file"
+// (safe to clear before a boot) from "an older daemon that writes no record
+// is serving invisibly" (never clear).
+func liveMinionServesHome() bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	self := os.Getpid()
+	for _, e := range entries {
+		pid, perr := strconv.Atoi(e.Name())
+		if perr != nil || pid == self {
+			continue
+		}
+		if minionServesHome(pid) {
+			return true
+		}
+	}
+	return false
+}
+
 // VerifiedDeadState narrows the daemon probe to the ONLY classification
 // that may authorize destructive repair: ConfirmedDead requires BOTH the
 // lifetime lock to be free AND the probe to classify the recorded process
 // dead. Everything weaker — including a probe that says dead while a live
 // process still holds the lock, or an unreadable record — is Uncertain.
 func VerifiedDeadState() DaemonProbe {
-	// NOTE: no lock-file evidence here. Probing opens the lock path with
-	// O_CREATE, so "the file exists" can be manufactured by our OWN probe
-	// on a previous run — the next reconcile would then read that file as
-	// proof a daemon once existed and erase a live legacy schedule. Only
-	// a boot ack (written by a daemon, never by a probe) or a record that
-	// names a provably dead process authorizes repair.
+	// Evidence policy: a provably dead PID record authorizes repair on its
+	// own; with NO record, our own artifacts (a boot ack and/or the
+	// lifetime lock — probes are non-creating, so neither can be
+	// manufactured by a plain read) authorize a boot-time clear ONLY while
+	// no Minion process is actually serving this home. Live-process
+	// evidence outranks artifacts, and a bare directory stays Uncertain.
 	if DaemonLockHeld() {
 		return DaemonProbeUncertain
 	}
 	switch ProbeDaemonState() {
 	case DaemonProbeConfirmedDead:
 		return DaemonProbeConfirmedDead
-	case DaemonProbeUnsupported:
-		// Platforms without a per-process probe: the lifetime lock path
-		// there is only ever STAT-ed, never created by a probe, so its
-		// existence is genuine evidence that a master once claimed this
-		// directory and is gone.
-		if !PIDFilePresent() && lockFileExists() {
-			return DaemonProbeConfirmedDead
-		}
-	case DaemonProbeUncertain:
-		// An absent PID file is ambiguous: an older-version daemon holds
-		// no lifetime lock and writes no ack, so it can be serving
-		// invisibly right now — and a DEAD generation's boot ack can sit
-		// in the same directory (reviewer's legacy-ack case: repairing on
-		// that ack alone dismantled a live legacy daemon's schedule).
-		// Without a PID record that is provably dead, the ack proves only
-		// that SOME generation once booted, never that none is serving:
-		// stay Uncertain. Crash recovery is unaffected — a crashed daemon
-		// leaves its PID record, and that record's confirmed death is the
-		// authorization.
+	}
+	// No provable record: with OUR artifacts present (boot ack and/or the
+	// non-creating-probe lifetime lock) a boot may clear a dead
+	// generation's remains — but ONLY while no Minion process is serving
+	// this home. Live-process evidence outranks artifacts; a bare
+	// directory (no artifacts at all) stays Uncertain.
+	if !PIDFilePresent() && (AckPresent() || lockFileExists()) && !liveMinionServesHome() {
+		return DaemonProbeConfirmedDead
 	}
 	return DaemonProbeUncertain
 }
@@ -504,5 +533,14 @@ func DaemonRunning() bool {
 	if DaemonLockOwned() {
 		return true
 	}
-	return ProbeDaemonState() == DaemonProbeAlive
+	if ProbeDaemonState() == DaemonProbeAlive {
+		return true
+	}
+	// A record-less daemon (legacy) serving THIS state directory is
+	// running even though nothing on disk proves it: work queued for it
+	// must wait for its claim instead of racing a second master onto the
+	// directory. Gated on the record being ABSENT: a present (even stale)
+	// record is the probe's business, and scanning /proc on every poll of
+	// the claim window is not free.
+	return !PIDFilePresent() && liveMinionServesHome()
 }

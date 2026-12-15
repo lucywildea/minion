@@ -67,7 +67,13 @@ func reconcileStaleSchedules(dbStore *store.Store, probe func() config.DaemonPro
 	}
 
 	reverted := 0
-	if active, err := dbStore.GetActiveMinions(); err == nil {
+	active, aerr := dbStore.GetActiveMinions()
+	if aerr != nil {
+		// Unknown schedule state is not "nothing to revert": callers use
+		// this result to decide whether a boot is safe. Refuse.
+		return reverted, fmt.Errorf("could not read schedule state: %w", aerr)
+	}
+	{
 		for name, isActive := range active {
 			if !isActive {
 				continue

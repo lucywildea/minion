@@ -59,23 +59,25 @@ func TestDoneAckIsGenerationLinked(t *testing.T) {
 func TestVerifiedDeadStateGenerationRules(t *testing.T) {
 	withStateDir(t)
 
-	// Our boot ack, pid record gone: NOT enough. A dead generation's ack
-	// can sit beside a live legacy daemon (no lock, no record) that is
-	// serving invisibly — repairing on the ack alone dismantles its
-	// schedule. Only a provably dead PID RECORD authorizes repair.
+	// Our boot ack, pid record gone, and NO Minion process serving this
+	// state home: the artifacts are a dead generation's remains and a boot
+	// may clear them. (A LIVE record-less daemon serving the same home
+	// flips this to Uncertain — covered by the e2e legacy-lost case, which
+	// cannot be faked inside a unit test without a real daemon.)
 	if err := os.WriteFile(AckPath, []byte("123 456 tok"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := VerifiedDeadState(); got != DaemonProbeUncertain {
-		t.Fatalf("boot ack without a pid record must stay uncertain, got %v", got)
+	if got := VerifiedDeadState(); got != DaemonProbeConfirmedDead {
+		t.Fatalf("boot ack with no pid and no live server should authorize a boot-time clear, got %v", got)
 	}
 
-	// Historical done ack, no pid file, no lock file: ambiguous -> Uncertain.
+	// Historical done ack, no pid file: same artifact class as the boot
+	// ack while no Minion serves the home -> a boot may clear the remains.
 	if err := os.WriteFile(AckPath, []byte("123 456 tok done"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := VerifiedDeadState(); got != DaemonProbeUncertain {
-		t.Fatalf("historical done ack must not authorize repair, got %v", got)
+	if got := VerifiedDeadState(); got != DaemonProbeConfirmedDead {
+		t.Fatalf("done ack with no pid and no live server should clear, got %v", got)
 	}
 
 	// Lock file only (nothing else): on stat-only platforms (probe
@@ -88,12 +90,10 @@ func TestVerifiedDeadStateGenerationRules(t *testing.T) {
 	if err := os.Remove(AckPath); err != nil {
 		t.Fatal(err)
 	}
-	want := DaemonProbeUncertain
-	if ProbeDaemonState() == DaemonProbeUnsupported {
-		want = DaemonProbeConfirmedDead
-	}
-	if got := VerifiedDeadState(); got != want {
-		t.Fatalf("lock-file-only evidence: want %v, got %v", want, got)
+	// Lifetime-lock-only evidence (no ack, no pid, no live server): the
+	// lock file is genuine — probes never create it — so a boot may clear.
+	if got := VerifiedDeadState(); got != DaemonProbeConfirmedDead {
+		t.Fatalf("lock-file-only evidence with no live server: want ConfirmedDead, got %v", got)
 	}
 
 	// Legacy dir: nothing of ours at all -> Uncertain, never repaired.

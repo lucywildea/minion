@@ -198,8 +198,13 @@ func killDaemonTarget(record string) {
 	if err != nil && !strings.Contains(err.Error(), "process already finished") {
 		return
 	}
-	for {
-		if err := process.Signal(syscall.Signal(0)); err != nil {
+	// Bounded and incarnation-aware: signal 0 answers "alive" for an
+	// unreaped zombie, which used to block this wait (and TUI input)
+	// forever. ProbeProcessPID sees zombies as dead; the deadline keeps a
+	// wedged process from blocking the caller indefinitely either way.
+	waitDeadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if config.ProbeProcessPID(process.Pid) == config.DaemonProbeConfirmedDead {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)

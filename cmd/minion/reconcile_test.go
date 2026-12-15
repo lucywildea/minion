@@ -155,3 +155,50 @@ func TestRevertKeepsScheduleAfterResurrect(t *testing.T) {
 		t.Fatal("up must restore the flag")
 	}
 }
+
+// An orderly shutdown must leave no ambiguity behind: the exiting daemon
+// clears its own rows under the scheduler fence, so a later boot cannot
+// resurrect them (reviewer's fore-stop case). Queued one-shots survive:
+// they belong to the NEXT scheduler, not to the leaving generation.
+func TestClearOwnFleetOnExitFlipsSchedulesOnly(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "test.db")
+	seed, err := store.InitStore(dbPath)
+	if err != nil {
+		t.Fatalf("InitStore: %v", err)
+	}
+	for _, name := range []string{"a.yaml", "b.yaml"} {
+		if serr := seed.SetMinionStatus(name, true); serr != nil {
+			t.Fatalf("SetMinionStatus: %v", serr)
+		}
+	}
+	if qerr := seed.QueueRun("c.yaml"); qerr != nil {
+		t.Fatalf("QueueRun: %v", qerr)
+	}
+	seed.Close()
+
+	prevDB, prevLock := config.DBPath, config.DaemonLockPath
+	config.DBPath = dbPath
+	config.DaemonLockPath = filepath.Join(dir, "daemon.lock")
+	t.Cleanup(func() { config.DBPath, config.DaemonLockPath = prevDB, prevLock })
+
+	clearOwnFleetOnExit()
+
+	check, err := store.InitStore(dbPath)
+	if err != nil {
+		t.Fatalf("InitStore(reopen): %v", err)
+	}
+	defer check.Close()
+	for _, name := range []string{"a.yaml", "b.yaml"} {
+		if check.GetMinionStatus(name) {
+			t.Fatalf("%s still Up after orderly exit", name)
+		}
+	}
+	queued, err := check.GetRunQueue()
+	if err != nil {
+		t.Fatalf("GetRunQueue: %v", err)
+	}
+	if len(queued) != 1 || queued[0] != "c.yaml" {
+		t.Fatalf("queued one-shot must survive the exit clear, got %v", queued)
+	}
+}

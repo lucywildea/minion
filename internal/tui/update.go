@@ -157,19 +157,16 @@ func (m *model) tuiEnsureScheduler() bool {
 		m.daemonRunning = true
 		return true
 	}
-	// A declared shutdown means the master will never tick again: booting
-	// beside it (the transition child would adopt it and exit 3) strands
-	// the flag this toggle just wrote. Wait out the drain, bounded.
+	// A declared shutdown means the master will never tick again, and a
+	// boot beside it (transition child adopting it) strands the intent.
+	// This runs INSIDE the scheduler fence — never wait here: the caller
+	// waited outside, and a still-dying owner is an honest decline that
+	// the caller may retry (reviewer: waiting while holding the fence,
+	// then booting without a post-drain recheck, revives stale rows).
 	if config.DaemonDying() {
-		deadline := time.Now().Add(45 * time.Second)
-		for config.DaemonLockHeld() && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if config.DaemonLockHeld() {
-			m.userNotice("The scheduler is shutting down but has not exited; the toggle was declined. Retry once it exits.")
-			m.daemonRunning = false
-			return false
-		}
+		m.userNotice("The scheduler is shutting down; the action was declined. Retry once it exits.")
+		m.daemonRunning = false
+		return false
 	}
 	// An existing but UNVERIFIABLE pid record (garbage, a legacy daemon
 	// that holds no lifetime lock) cannot be checked — and booting beside
@@ -203,16 +200,13 @@ func (m *model) tuiToggle(filename string) {
 	m.notice = ""
 	stopDaemon := false
 	retireRecord := ""
-	// A master that has DECLARED shutdown will never tick again. Wait it
-	// out OUTSIDE the locked window (holding the fence through a drain
-	// blocks the very exit we are waiting for), so the reconcile inside
-	// the window sees the truth and clears the dead generation's rows.
-	waitOutDeclaredShutdown()
+	var currentState bool
+	needEnsure := false
 	m.lockedTransition(func() {
 		if !m.reconcileBeforeTransition() {
 			return
 		}
-		currentState := m.db.GetMinionStatus(filename)
+		currentState = m.db.GetMinionStatus(filename)
 		newState := !currentState
 		if err := m.db.SetMinionStatus(filename, newState); err != nil {
 			// A silent failed write would leave the screen claiming a
@@ -221,47 +215,77 @@ func (m *model) tuiToggle(filename string) {
 			return
 		}
 		if newState {
-			// The owner seen before this write may have died while the DB
-			// write lock was held. A boot re-reads EVERY Up row, so the
-			// dead generation's schedules would resurrect beside this
-			// toggle: clear them now and re-assert only this one.
-			if config.VerifiedDeadState() == config.DaemonProbeConfirmedDead {
-				if !m.reconcileBeforeTransition() {
+			needEnsure = true
+			return
+		}
+		m.upCount--
+		// A retirement is only a candidate here: the helper re-reads
+		// DB truth under the scheduler lock before signaling, so work
+		// or schedules accepted after this decision keep the daemon
+		// alive. The record is captured NOW (decision time), not
+		// after the lock drops: retirement must address the daemon
+		// this decision was about, never one booted in between.
+		if b, rerr := os.ReadFile(config.PIDPath); rerr == nil {
+			retireRecord = strings.TrimSpace(string(b))
+		}
+		stopDaemon = true
+	})
+
+	if needEnsure {
+		// The activation phase is its own decision, taken AFTER any
+		// shutdown that was declared while the write was pending has
+		// drained: wait OUTSIDE the fence (holding it would block the
+		// very exit), then reacquire, RE-READ the world, reconcile the
+		// dead generation's rows away, re-assert only this toggle, and
+		// only then boot. Reviewer: the earlier single-phase version
+		// booted exempt from its own repair and revived `second`.
+		activated := false
+		for attempt := 0; attempt < 3 && !activated; attempt++ {
+			waitOutDeclaredShutdown()
+			retrying := false
+			m.lockedTransition(func() {
+				if config.DaemonDying() {
+					retrying = true // drain still finishing; loop and wait again
+					return
+				}
+				if config.VerifiedDeadState() == config.DaemonProbeConfirmedDead {
+					if !m.reconcileBeforeTransition() {
+						if rerr := m.db.SetMinionStatus(filename, currentState); rerr != nil {
+							m.userNotice(fmt.Sprintf("Toggle failed AND the rollback could not record the previous state (%v); this schedule may still show Up — run `minion list` to repair.", rerr))
+						} else {
+							m.userNotice("Toggle reverted: the scheduler did not start.")
+						}
+						activated = true
+						return
+					}
+					// reconcile flipped every stale row (this one included)
+					if err := m.db.SetMinionStatus(filename, true); err != nil {
+						m.userNotice("Toggle failed: could not save the new state; nothing changed.")
+						activated = true
+						return
+					}
+				}
+				m.upCount++
+				if !m.tuiEnsureScheduler() {
+					m.upCount--
 					if rerr := m.db.SetMinionStatus(filename, currentState); rerr != nil {
 						m.userNotice(fmt.Sprintf("Toggle failed AND the rollback could not record the previous state (%v); this schedule may still show Up — run `minion list` to repair.", rerr))
 					} else {
 						m.userNotice("Toggle reverted: the scheduler did not start.")
 					}
-					return
 				}
-				if err := m.db.SetMinionStatus(filename, true); err != nil {
-					m.userNotice("Toggle failed: could not save the new state; nothing changed.")
-					return
-				}
-			}
-			m.upCount++
-			if !m.tuiEnsureScheduler() {
-				m.upCount--
+				activated = true
+			})
+			if retrying && attempt == 2 {
 				if rerr := m.db.SetMinionStatus(filename, currentState); rerr != nil {
 					m.userNotice(fmt.Sprintf("Toggle failed AND the rollback could not record the previous state (%v); this schedule may still show Up — run `minion list` to repair.", rerr))
 				} else {
 					m.userNotice("Toggle reverted: the scheduler did not start.")
 				}
 			}
-		} else {
-			m.upCount--
-			// A retirement is only a candidate here: the helper re-reads
-			// DB truth under the scheduler lock before signaling, so work
-			// or schedules accepted after this decision keep the daemon
-			// alive. The record is captured NOW (decision time), not
-			// after the lock drops: retirement must address the daemon
-			// this decision was about, never one booted in between.
-			if b, rerr := os.ReadFile(config.PIDPath); rerr == nil {
-				retireRecord = strings.TrimSpace(string(b))
-			}
-			stopDaemon = true
 		}
-	})
+	}
+
 	// The helper runs OUTSIDE the locked window: it takes the scheduler
 	// lock itself for its final decision (activation serialization), then
 	// signals and waits for exit without holding any lock the daemon's
@@ -287,7 +311,7 @@ func (m *model) tuiToggle(filename string) {
 // strands exactly the crashed jobs this operation must resume.
 func (m *model) tuiQueueRun(filename string) {
 	m.notice = ""
-	waitOutDeclaredShutdown()
+	queued := false
 	m.lockedTransition(func() {
 		if !m.reconcileBeforeTransition() {
 			return
@@ -300,19 +324,35 @@ func (m *model) tuiQueueRun(filename string) {
 			m.userNotice("Run failed: the queue write was rejected; nothing was scheduled.")
 			return
 		}
-		// Same write-window hazard as the toggle: the executor boot must
-		// not resurrect a dead generation's schedules (the queued run
-		// itself is safe — reconcile never touches run_queue).
-		if config.VerifiedDeadState() == config.DaemonProbeConfirmedDead {
-			if !m.reconcileBeforeTransition() {
-				m.userNotice("The run stays queued; the scheduler repair failed and nothing was started.")
-				return
-			}
-		}
-		if !m.tuiEnsureScheduler() {
-			m.userNotice("The run stays queued and will execute on the next successful scheduler start.")
-		}
+		queued = true
 	})
+	if queued {
+		// Same two-phase discipline as the toggle: the executor decision
+		// is taken only after any shutdown declared during the write has
+		// drained, under a freshly reacquired fence, with a re-read and
+		// reconcile immediately before the boot. The queued row itself
+		// survives reconcile (it never touches run_queue).
+		done := false
+		for attempt := 0; attempt < 3 && !done; attempt++ {
+			waitOutDeclaredShutdown()
+			m.lockedTransition(func() {
+				if config.DaemonDying() {
+					return // loop re-waits outside the fence
+				}
+				if config.VerifiedDeadState() == config.DaemonProbeConfirmedDead {
+					if !m.reconcileBeforeTransition() {
+						m.userNotice("The run stays queued; the scheduler repair failed and nothing was started.")
+						done = true
+						return
+					}
+				}
+				if !m.tuiEnsureScheduler() {
+					m.userNotice("The run stays queued and will execute on the next successful scheduler start.")
+				}
+				done = true
+			})
+		}
+	}
 	go ensureQueuedRunExecutes(filename)
 }
 

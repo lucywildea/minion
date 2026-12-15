@@ -134,10 +134,18 @@ func migrateSchema(db *sql.DB) error {
 	var count int
 	_ = db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pet_state'").Scan(&count)
 	if count > 0 {
-		_, _ = db.Exec(`
-			INSERT OR IGNORE INTO character_state (minion_filename, total_runs, total_matches, last_results, last_errors)
-			SELECT minion_filename, total_runs, total_matches, last_results, last_errors FROM pet_state
-		`)
+		// Only migrate when there is something to migrate: an EMPTY legacy
+		// pet_state table must not make every open a write. Under a held
+		// writer that INSERT waited out the busy window and turned `list`
+		// into a multi-second stall (reviewer: pet_state open).
+		var petRows int
+		_ = db.QueryRow("SELECT COUNT(*) FROM pet_state").Scan(&petRows)
+		if petRows > 0 {
+			_, _ = db.Exec(`
+				INSERT OR IGNORE INTO character_state (minion_filename, total_runs, total_matches, last_results, last_errors)
+				SELECT minion_filename, total_runs, total_matches, last_results, last_errors FROM pet_state
+			`)
+		}
 	}
 
 	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('character_state') WHERE name='created_at'").Scan(&hasCol)

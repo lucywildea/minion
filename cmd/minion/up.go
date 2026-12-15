@@ -226,6 +226,7 @@ Usage:
 			display string
 		}
 		startedCount := 0
+		rowFailures := 0
 		var writeFailures []string
 		for _, m := range minions {
 			if target == "all" || m.Filename == target || m.Name == target {
@@ -244,8 +245,10 @@ Usage:
 					// nothing about the other rows, which must keep the
 					// activation they already earned (reviewer: contention
 					// timeout). A deterministic refusal below is systemic
-					// and rolls the batch back instead.
+					// and rolls the batch back instead. The command still
+					// FAILS overall: a row did not start.
 					fmt.Printf("Error starting %s: %v\n", m.Name, err)
+					rowFailures++
 					continue
 				}
 				if err != nil {
@@ -303,6 +306,11 @@ Usage:
 			// the ones it wrote and fail, or the caller believes a
 			// half-populated fleet is running (reviewer: partial).
 			rollback(fmt.Sprintf("Nothing was scheduled: %d minion(s) could not be activated.", len(writeFailures)))
+		}
+
+		if rowFailures > 0 {
+			fmt.Fprintf(os.Stderr, "%d minion(s) could not be activated.\n", rowFailures)
+			os.Exit(1)
 		}
 
 		if startedCount == 0 {
@@ -464,7 +472,13 @@ func isBusyErr(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "locked") || strings.Contains(msg, "busy")
+	// Substring "locked" also matches "blocked": a trigger RAISE(ABORT,
+	// 'activation blocked') must stay a deterministic refusal, not be
+	// reclassified as transient contention (reviewer: round16
+	// blocked-trigger).
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is busy")
 }
 
 func successorOwnsState() bool {

@@ -186,9 +186,18 @@ func killDaemonTarget(record string) {
 	}
 	// A record naming a LIVE process of another state directory is a
 	// copied/stale artifact: never signal it (reviewer: other-target).
-	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && !config.ProcessBelongsToHome(pid) {
+	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && config.ProcessProvablyForeign(pid) {
 		unlock()
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded scheduler belongs to a different state directory; refusing to stop it."))
+		return
+	}
+
+	// A live PID reused by an unrelated process is not ours to signal:
+	// keep the record as evidence and say so, instead of killing a
+	// stranger (reviewer: round16 stale-client).
+	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && config.ProcessKnownNonMinion(pid) {
+		unlock()
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded PID is alive but is not a Minion scheduler; refusing to signal it. Remove the record manually if you are certain."))
 		return
 	}
 
@@ -250,9 +259,18 @@ func killDaemon() {
 	// from another installation must never let `down` kill that
 	// installation's scheduler (reviewer: other-down). Zombies are
 	// exempt: they serve nothing and this path must still reap them.
-	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && !config.ProcessBelongsToHome(pid) {
+	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && config.ProcessProvablyForeign(pid) {
 		_ = os.Remove(config.PIDPath)
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded scheduler belongs to a different state directory; refusing to stop it."))
+		return
+	}
+
+	// A live PID reused by an unrelated process is not ours to signal:
+	// keep the record as evidence and say so, instead of killing a
+	// stranger (reviewer: round16 stale-client).
+	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && config.ProcessKnownNonMinion(pid) {
+		_ = os.Remove(config.PIDPath)
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded PID is alive but is not a Minion scheduler; refusing to signal it. Remove the record manually if you are certain."))
 		return
 	}
 

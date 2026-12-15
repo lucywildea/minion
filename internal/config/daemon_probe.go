@@ -451,8 +451,12 @@ func stateHomeRoot() string {
 // program that merely accepts a "serve" verb and a shared HOME does not
 // (reviewer: rclone serve http).
 func holdsHomeArtifacts(pid int) bool {
-	dir := normalizeHomePath(stateHomeRoot())
-	if dir == "" {
+	// Only the state directory itself counts. The bare HOME is too broad:
+	// rclone with --log-file or a redirected stderr holds fds under HOME
+	// and would be mistaken for a scheduler again (reviewer: round16
+	// rclone-log / rclone-fd).
+	dir := normalizeHomePath(filepath.Dir(DaemonLockPath))
+	if dir == "" || dir == "." {
 		return false
 	}
 	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
@@ -617,6 +621,59 @@ func ServingSchedulerForHome() bool { return scanHomeServers() == HomeScanServer
 // ProcessServesThisHome reports whether pid is a serving scheduler for this
 // state directory (same HOME + serving subcommand).
 func ProcessServesThisHome(pid int) bool { return minionServesHome(pid) }
+
+// ProcessProvablyForeign reports whether pid's OWNERSHIP is readable and
+// names a DIFFERENT state directory. Unreadable evidence (no procfs, denied
+// environ) is NOT proof of foreignness: a platform that cannot verify
+// ownership must fall back to the recorded PID rather than refuse to stop
+// its own scheduler (reviewer: round16 noproc down-own).
+func ProcessProvablyForeign(pid int) bool {
+	if pid <= 0 || pid == os.Getpid() {
+		return false
+	}
+	want := normalizeHomePath(stateHomeRoot())
+	if want == "" {
+		return false
+	}
+	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		return false
+	}
+	home := ""
+	for _, kv := range strings.Split(string(env), "\x00") {
+		if strings.HasPrefix(kv, "HOME=") {
+			home = strings.TrimPrefix(kv, "HOME=")
+			break
+		}
+	}
+	if home == "" {
+		return false
+	}
+	return normalizeHomePath(home) != want
+}
+
+// ProcessKnownNonMinion reports whether readable evidence says pid is a
+// live process that is NOT a Minion (no state-dir handles, no Minion exe,
+// no daemon marker). Unreadable evidence returns false: a platform without
+// procfs must fall back to the recorded PID, never claim proof it lacks
+// (reviewer: round16 stale-client vs noproc down-own).
+func ProcessKnownNonMinion(pid int) bool {
+	if pid <= 0 || pid == os.Getpid() {
+		return false
+	}
+	env, envErr := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	exe, exeErr := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if envErr != nil || exeErr != nil {
+		return false
+	}
+	if strings.Contains(string(env), "MINION_DAEMON_SPAWNED=1") {
+		return false
+	}
+	if strings.Contains(strings.ToLower(filepath.Base(exe)), "minion") {
+		return false
+	}
+	return !holdsHomeArtifacts(pid)
+}
 
 // ProcessBelongsToHome reports whether pid belongs to this state directory
 // (same HOME) regardless of role. Signalling decisions use this: a

@@ -129,10 +129,13 @@ func TestQueueRunRefreshesRequestTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err := s.QueueRun("a.yaml"); err != nil {
+	// Seed an EXPIRED timestamp: an INSERT OR IGNORE implementation would
+	// leave it untouched and still look "recent enough" to a loose check
+	// (reviewer: the old assertion accepted timestamps up to a second old).
+	seeded := time.Now().Add(-10 * time.Minute).Format(time.RFC3339Nano)
+	if _, err := s.db.Exec("INSERT OR REPLACE INTO run_queue (minion_filename, requested_at) VALUES ('a.yaml', ?)", seeded); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(20 * time.Millisecond)
 	if err := s.QueueRun("a.yaml"); err != nil {
 		t.Fatal(err)
 	}
@@ -140,12 +143,15 @@ func TestQueueRunRefreshesRequestTime(t *testing.T) {
 	if err := s.db.QueryRow("SELECT requested_at FROM run_queue WHERE minion_filename = 'a.yaml'").Scan(&at); err != nil {
 		t.Fatal(err)
 	}
+	if at == seeded {
+		t.Fatal("re-queue did not rewrite requested_at (INSERT OR IGNORE would do this)")
+	}
 	parsed, err := time.Parse(time.RFC3339Nano, at)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if time.Since(parsed) > time.Second {
-		t.Fatalf("requested_at was not refreshed by re-queue: %s", at)
+	if time.Since(parsed) > 2*time.Second {
+		t.Fatalf("requested_at was not refreshed to now: %s", at)
 	}
 }
 
@@ -217,5 +223,43 @@ func TestInitStoreReadOnlyWhenSchemaCurrent(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("InitStore blocked opening a current schema")
+	}
+}
+
+// A migrated database that still carries an EMPTY legacy pet_state table
+// must open read-only: the one-time backfill may only write when the old
+// table actually has rows (reviewer: pet_state open took 9.7s under a
+// held writer).
+func TestInitStoreReadOnlyWithEmptyPetState(t *testing.T) {
+	dbPath := "/tmp/minion_test_" + t.Name() + ".db"
+	defer os.Remove(dbPath)
+	first, err := InitStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.db.Exec("CREATE TABLE pet_state (minion_filename TEXT PRIMARY KEY, total_runs INTEGER, total_matches INTEGER, last_results INTEGER, last_errors INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Exec("ROLLBACK")
+
+	start := time.Now()
+	s2, err := InitStore(dbPath)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("InitStore failed with empty pet_state: %v", err)
+	}
+	s2.Close()
+	if elapsed > time.Second {
+		t.Fatalf("InitStore blocked %v on an empty pet_state table", elapsed)
 	}
 }

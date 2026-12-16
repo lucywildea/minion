@@ -261,7 +261,7 @@ func isDaemonRunning() bool {
 // can record (pid, bootTime) pairs: the probe later proves ownership via
 // that pair instead of guessing from the binary name.
 func selfBootTime() string {
-	raw, err := os.ReadFile("/proc/self/stat")
+	raw, err := os.ReadFile(filepath.Join(config.ProcRoot(), "self", "stat"))
 	if err != nil {
 		return ""
 	}
@@ -866,7 +866,11 @@ func queueMinionRun(filename string) {
 		fmt.Fprintf(os.Stderr, "Scheduler was offline: %d minion(s) reverted from Up to Down. Use `minion up` to re-schedule.\n", reverted)
 	}
 
-	if err := dbStore.QueueRun(m.Filename); err != nil {
+	// One request generation per invocation: its outcome is keyed by this
+	// id, so a later retry of the same minion cannot erase the result this
+	// waiter has not read yet.
+	requestID := store.NewRunRequestID()
+	if err := dbStore.QueueRunRequest(m.Filename, requestID); err != nil {
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Failed to queue run: %v", err)))
 		os.Exit(1)
 	}
@@ -921,12 +925,19 @@ func queueMinionRun(filename string) {
 			time.Sleep(50 * time.Millisecond)
 			// Non-destructive: GetRunQueue PURGES stale rows, so polling
 			// with it let expiry masquerade as a claim.
-			present, fresh, qerr := dbStore.RunQueueState(m.Filename)
+			present, fresh, currentID, qerr := dbStore.QueuedRequestState(m.Filename)
 			if qerr == nil && !present {
 				// Gone within its freshness window: a scheduler either
 				// claimed it or refused it. A refusal must fail here.
-				rejectIfRecorded(dbStore, m.Filename)
+				failIfRejected(dbStore, requestID)
 				return
+			}
+			if qerr == nil && present && currentID != requestID {
+				// Another request for this minion replaced ours before
+				// any scheduler claimed it. That is not our claim.
+				failIfRejected(dbStore, requestID)
+				fmt.Fprintln(os.Stderr, "The queued run was superseded by a newer request before a scheduler claimed it; nothing was executed by this invocation.")
+				os.Exit(1)
 			}
 			if qerr == nil && !fresh {
 				fmt.Fprintln(os.Stderr, "The queued run expired before any scheduler claimed it; nothing was executed. Retry once a scheduler is running.")
@@ -946,10 +957,15 @@ func queueMinionRun(filename string) {
 		// NON-dying owner may be trusted to claim it next tick; anything
 		// else falls through to the boot path below, and an unclaimed
 		// item with no owner is a failure, never a success.
-		present, fresh, qerr := dbStore.RunQueueState(m.Filename)
+		present, fresh, currentID, qerr := dbStore.QueuedRequestState(m.Filename)
 		if qerr == nil && !present {
-			rejectIfRecorded(dbStore, m.Filename)
+			failIfRejected(dbStore, requestID)
 			return // claimed during the final sample
+		}
+		if qerr == nil && present && currentID != requestID {
+			failIfRejected(dbStore, requestID)
+			fmt.Fprintln(os.Stderr, "The queued run was superseded by a newer request before a scheduler claimed it; nothing was executed by this invocation.")
+			os.Exit(1)
 		}
 		if qerr == nil && !fresh {
 			fmt.Fprintln(os.Stderr, "The queued run expired before any scheduler claimed it; nothing was executed. Retry once a scheduler is running.")
@@ -1003,12 +1019,12 @@ func queueMinionRun(filename string) {
 	}
 }
 
-// rejectIfRecorded fails the command when a queued request left the queue
+// failIfRejected fails the command when a queued request left the queue
 // because the scheduler REFUSED it. The row's disappearance is only a claim
-// when no outcome was recorded; a rejection is a failed request, never a
-// successful run.
-func rejectIfRecorded(dbStore *store.Store, filename string) {
-	outcome, detail, ok, err := dbStore.QueuedRunOutcome(filename)
+// when no outcome was recorded for THIS request id; a rejection is a failed
+// request, never a successful run.
+func failIfRejected(dbStore *store.Store, requestID string) {
+	outcome, detail, ok, err := dbStore.QueuedRunOutcome(requestID)
 	if err != nil || !ok || outcome != "rejected" {
 		return
 	}
@@ -1388,20 +1404,21 @@ func syncFleet(ctx context.Context, dbStore *store.Store, c *cron.Cron, schedule
 }
 
 func processRunQueue(ctx context.Context, dbStore *store.Store, activeCancels *sync.Map) bool {
-	queue, err := dbStore.GetRunQueue()
+	queue, err := dbStore.GetRunQueueEntries()
 	if err != nil || len(queue) == 0 {
 		return false
 	}
 
 	spawned := false
-	for _, filename := range queue {
+	for _, entry := range queue {
+		filename, requestID := entry.Filename, entry.RequestID
 		m, err := config.LoadMinion(filename)
 		if err != nil {
 			// The request can never execute. Record the refusal so the
 			// waiting client fails; deleting the row silently made it
 			// report success for work that was dropped.
 			logMessage("WARN", filename, fmt.Sprintf("Queued run rejected: %v", err))
-			_ = dbStore.RejectQueuedRun(filename, "the minion configuration could not be loaded")
+			_ = dbStore.RejectQueuedRun(filename, requestID, "the minion configuration could not be loaded")
 			continue
 		}
 		// A queued run is consent for the job AS CONFIGURED NOW. If the
@@ -1412,7 +1429,7 @@ func processRunQueue(ctx context.Context, dbStore *store.Store, activeCancels *s
 		// like a claim.
 		if m.Enabled != nil && !*m.Enabled {
 			logMessage("WARN", m.Name, "Queued run dropped: the job is disabled.")
-			_ = dbStore.RejectQueuedRun(filename, "the job is disabled in its YAML")
+			_ = dbStore.RejectQueuedRun(filename, requestID, "the job is disabled in its YAML")
 			continue
 		}
 		logMessage("INFO", m.Name, "Triggering immediate manual execution from queue.")
@@ -1428,9 +1445,9 @@ func processRunQueue(ctx context.Context, dbStore *store.Store, activeCancels *s
 			executeMinion(ctx, dbStore, mm, "manual", activeCancels)
 		}(m.Filename, m)
 		spawned = true
-		// The claim itself: removing the row is what tells the waiting
-		// client (and any other launcher) that this request was taken.
-		_ = dbStore.DequeueRun(filename)
+		// The claim itself: removing exactly THIS request is what tells
+		// the waiting client it was taken. A retry queued meanwhile stays.
+		_ = dbStore.DequeueRunRequest(filename, requestID)
 	}
 	return spawned
 }

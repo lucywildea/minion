@@ -1,8 +1,8 @@
 package config
 
 import (
-	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -53,7 +53,7 @@ func PIDFilePresent() bool {
 // status distinguishes a genuinely absent process from a transient read or
 // parse failure: only absence may classify as confirmed death.
 func procBootTime(pid int) (state byte, bootTime string, status procStatus) {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			// Distinguish "this pid is gone" from "the proc filesystem
@@ -318,8 +318,10 @@ func DaemonOwnerProven() bool {
 		return false
 	}
 	// The lifetime lock is the kernel's own answer: exactly one process
-	// can hold it, and it is released only when that process dies.
-	if DaemonLockOwned() {
+	// can hold it, and it is released only when that process dies. The
+	// /proc/locks fallback keeps that answer available when the lock file
+	// itself cannot be opened (a permission wall).
+	if lifetimeLockHeld() {
 		return true
 	}
 	// A legacy daemon (a release that predates the lifetime lock) is
@@ -333,6 +335,18 @@ func DaemonOwnerProven() bool {
 		return true
 	}
 	return false
+}
+
+// DaemonAckPID reports the pid named by the current boot handshake, if a
+// readable one exists. Where procfs is unavailable this is the only
+// owner-specific evidence that a PID record belongs to a real scheduler
+// generation of THIS installation.
+func DaemonAckPID() (int, bool) {
+	pid, _, _, ok := ackRecord()
+	if !ok {
+		return 0, false
+	}
+	return pid, true
 }
 
 // DaemonShutdownIntent reports that the recorded daemon has DECLARED its
@@ -373,122 +387,6 @@ func DaemonDying() bool {
 // CLI reconcile, in-lock re-reconcile and the TUI all use this one rule.
 func DaemonVerifiedDead() bool {
 	return !DaemonLockHeld() && ProbeDaemonState() == DaemonProbeConfirmedDead
-}
-
-// ProcessRole classifies a live process relative to THIS state directory.
-type ProcessRole int
-
-const (
-	RoleUnknown ProcessRole = iota
-	RoleClient
-	RoleServer
-)
-
-// procfsAvailable reports whether process descriptors are observable on
-// this platform (a readable self stat implies a usable /proc).
-func procfsAvailable() bool {
-	_, _, status := procBootTime(os.Getpid())
-	return status != procReadError
-}
-
-// classifyForHome inspects pid and decides whether it belongs to this
-// state directory, and whether it is a serving scheduler or a client.
-//
-// Membership is decided by the FILES the process holds open, never by its
-// HOME, its binary name or a path prefix. That is what makes a symlinked
-// state directory and a renamed legacy daemon work, while a log file
-// anywhere in the tree (`rclone serve http`, `tail -f minion.log`) stays
-// irrelevant. An unreadable descriptor table is absence of evidence: the
-// process is reported as not ours, and every action that follows is still
-// arbitrated by the lifetime lock.
-func classifyForHome(pid int) (ProcessRole, bool) {
-	kinds, readable := openResourceKinds(pid)
-	if !readable || len(kinds) == 0 {
-		return RoleUnknown, false
-	}
-	// The lifetime lock is held by exactly one serving scheduler for its
-	// whole life.
-	if kinds[resourceLifetime] {
-		return RoleServer, true
-	}
-	// A legacy daemon keeps no lifetime lock. It is identified by the
-	// database handle it serves from plus its serving subcommand; an
-	// unrelated `serve` in the same HOME holds neither this database nor
-	// any lock, and an open TUI or one-shot CLI is a client.
-	if kinds[resourceDatabase] && servingCommand(pid) {
-		return RoleServer, true
-	}
-	return RoleClient, true
-}
-
-// HomeScanResult is the outcome of looking for servers of this state
-// directory.
-type HomeScanResult int
-
-const (
-	// HomeScanInconclusive: at least one process serving this state
-	// directory exists that could not be classified. Absence of proof is
-	// not proof of absence — no destructive decision may rest on this.
-	HomeScanInconclusive HomeScanResult = iota
-	HomeScanNoServer
-	HomeScanServer
-)
-
-// scanHomeServers looks for serving schedulers of THIS state directory in
-// /proc.
-func scanHomeServers() HomeScanResult {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return HomeScanInconclusive
-	}
-	result := HomeScanNoServer
-	self := os.Getpid()
-	for _, e := range entries {
-		pid, perr := strconv.Atoi(e.Name())
-		if perr != nil || pid == self || pid == os.Getppid() {
-			continue
-		}
-		role, ours := classifyForHome(pid)
-		if !ours {
-			continue
-		}
-		switch role {
-		case RoleServer:
-			return HomeScanServer
-		case RoleClient:
-			// An open TUI or a one-shot CLI in this directory is not a
-			// serving scheduler and must not block repair — treating
-			// clients as "inconclusive" kept a dead generation's rows
-			// alive and let the next boot resurrect them.
-		default:
-			result = HomeScanInconclusive
-		}
-	}
-	return result
-}
-
-// minionServesHome reports whether pid is a serving scheduler for THIS
-// state directory: it holds this directory's lifetime lock (or, for a
-// legacy release, its database while running a serving subcommand).
-func minionServesHome(pid int) bool {
-	role, ours := classifyForHome(pid)
-	return ours && role == RoleServer
-}
-
-// ServingSchedulerForHome reports whether any live process is serving THIS
-// state directory (role-aware: clients never count).
-func ServingSchedulerForHome() bool { return scanHomeServers() == HomeScanServer }
-
-// ProcessServesThisHome reports whether pid is a serving scheduler for this
-// state directory (file ownership + serving subcommand).
-func ProcessServesThisHome(pid int) bool { return minionServesHome(pid) }
-
-// ProcessBelongsToHome reports whether pid holds any of this state
-// directory's files, regardless of role. Signalling decisions use the
-// stricter SignalAuthorityFor: membership alone is not permission.
-func ProcessBelongsToHome(pid int) bool {
-	kinds, readable := openResourceKinds(pid)
-	return readable && len(kinds) > 0
 }
 
 // VerifiedDeadState narrows the daemon probe to the ONLY classification

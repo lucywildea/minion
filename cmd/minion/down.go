@@ -247,19 +247,32 @@ func killDaemon() {
 		return
 	}
 
-	// Authority to signal comes from positive file evidence: only a
-	// process that provably holds this state directory's scheduler
-	// resources may be signalled. Where descriptor ownership is not
-	// observable (no procfs), the exact process the record names is the
-	// strongest available evidence and the record must verify.
+	// A record that carries a boot time must match the live process in
+	// EVERY branch, whether or not the process looks like a scheduler. A
+	// generation mismatch is never overridden by other evidence.
+	if len(fields) > 1 && !config.VerifyRecordOwnership(pid, fields[1]) {
+		fmt.Fprintf(os.Stderr, "Refusing to signal PID %d: the recorded boot time does not match the live process. The PID record was kept.\n", pid)
+		os.Exit(1)
+	}
+
+	// Authority to signal comes from positive evidence: only a process
+	// that provably serves this state directory may be signalled.
+	// Where descriptor ownership is not observable (no procfs), the record
+	// is the only evidence available — a two-field record has already been
+	// verified above, and a pid-only record is accepted only when the
+	// lifetime lock is held AND this installation's own boot handshake
+	// names the same pid. An arbitrary pid-only record is refused.
 	switch auth, why := config.SignalAuthorityFor(pid); auth {
 	case config.SignalRefused:
 		fmt.Fprintf(os.Stderr, "Refusing to signal PID %d: %s. The PID record was kept; remove it manually if you are certain no scheduler is running.\n", pid, why)
 		os.Exit(1)
 	case config.SignalUnverified:
-		if len(fields) < 2 || !config.VerifyRecordOwnership(pid, fields[1]) {
-			fmt.Fprintf(os.Stderr, "Refusing to signal PID %d: the record cannot be verified on this platform. The PID record was kept.\n", pid)
-			os.Exit(1)
+		if len(fields) < 2 {
+			ackPID, ok := config.DaemonAckPID()
+			if !ok || ackPID != pid || !config.DaemonLockHeld() {
+				fmt.Fprintf(os.Stderr, "Refusing to signal PID %d: this platform cannot verify the process and the record is not backed by this installation's boot handshake. The PID record was kept.\n", pid)
+				os.Exit(1)
+			}
 		}
 	}
 

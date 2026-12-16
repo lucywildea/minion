@@ -4,6 +4,7 @@ package minion
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -15,7 +16,7 @@ import (
 // file per /proc/locks (linux). nil means "unknown" — no procfs, or the
 // file could not be stat'ed — and callers fall back to weaker evidence.
 func lockHolderPids() []int {
-	raw, err := os.ReadFile("/proc/locks")
+	raw, err := os.ReadFile(filepath.Join(config.ProcRoot(), "locks"))
 	if err != nil {
 		return nil
 	}

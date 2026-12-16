@@ -1,8 +1,11 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -51,7 +54,8 @@ func InitStore(dbPath string) (*Store, error) {
 	);
 	CREATE TABLE IF NOT EXISTS run_queue (
 		minion_filename TEXT PRIMARY KEY,
-		requested_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		requested_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		request_id TEXT NOT NULL DEFAULT ''
 	);
 	CREATE TABLE IF NOT EXISTS abort_queue (
 		minion_filename TEXT PRIMARY KEY,
@@ -79,7 +83,8 @@ func InitStore(dbPath string) (*Store, error) {
 		PRIMARY KEY (file_path, minion_filename)
 	);
 	CREATE TABLE IF NOT EXISTS run_queue_result (
-		minion_filename TEXT PRIMARY KEY,
+		request_id TEXT PRIMARY KEY,
+		minion_filename TEXT NOT NULL,
 		outcome TEXT NOT NULL,
 		detail TEXT NOT NULL DEFAULT '',
 		resolved_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -130,6 +135,33 @@ func migrateSchema(db *sql.DB) error {
 	// then clears only the rows it owned. Without this, exit-cleanup wiped
 	// every active row — including an activation a successor had already
 	// accepted (reviewer: write-term).
+	// run_queue.request_id: the generation of one manual request. Existing
+	// queues keep their rows (empty id) and are claimed normally.
+	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('run_queue') WHERE name='request_id'").Scan(&hasCol)
+	if hasCol == 0 {
+		if _, err := db.Exec("ALTER TABLE run_queue ADD COLUMN request_id TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("migrate run_queue.request_id: %w", err)
+		}
+	}
+	// run_queue_result used to be keyed by filename, which let a retry
+	// erase an outcome a paused waiter had not read. Its rows are
+	// transient, so an older shape is recreated rather than migrated.
+	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('run_queue_result') WHERE name='request_id'").Scan(&hasCol)
+	if hasCol == 0 {
+		if _, err := db.Exec("DROP TABLE IF EXISTS run_queue_result"); err != nil {
+			return fmt.Errorf("reset run_queue_result: %w", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE run_queue_result (
+			request_id TEXT PRIMARY KEY,
+			minion_filename TEXT NOT NULL,
+			outcome TEXT NOT NULL,
+			detail TEXT NOT NULL DEFAULT '',
+			resolved_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return fmt.Errorf("recreate run_queue_result: %w", err)
+		}
+	}
+
 	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('minion_status') WHERE name='owner_pid'").Scan(&hasCol)
 	if hasCol == 0 {
 		if _, err := db.Exec("ALTER TABLE minion_status ADD COLUMN owner_pid INTEGER DEFAULT 0"); err != nil {
@@ -321,55 +353,80 @@ func (s *Store) GetMinionStatus(minionFilename string) bool {
 	return isActive
 }
 
+// NewRunRequestID returns an identifier for one manual run request. It
+// scopes the request's outcome: a later request for the same minion must
+// never be able to erase the outcome an earlier waiter has not read yet.
+func NewRunRequestID() string {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+// QueueRun enqueues a manual run without a caller-visible request id (TUI
+// and chain paths do not wait on an outcome).
 func (s *Store) QueueRun(minionFilename string) error {
-	// REPLACE, not IGNORE: an operator asking again for a run must refresh
-	// the request time. Keeping a stale timestamp let a retried run expire
-	// inside the fresh boot's first tick and vanish silently (reviewer:
-	// retry-expired / retry-elapsed).
-	//
-	// The previous outcome is cleared in the SAME transaction: any result
-	// row observed after this insert was written by a scheduler handling
-	// THIS request, never by an earlier one.
+	return s.QueueRunRequest(minionFilename, NewRunRequestID())
+}
+
+// QueueRunRequest enqueues a run under a specific request id.
+//
+// REPLACE, not IGNORE: an operator asking again must refresh the request
+// time, or a retried run expires inside the fresh boot's first tick and
+// vanishes silently (reviewer: retry-expired / retry-elapsed).
+//
+// Outcomes are NOT cleared here: they are keyed by request id, so an older
+// waiter keeps its own result even after a retry (reviewer: reject-retry).
+// Only outcomes older than a day are pruned, which keeps the table bounded.
+func (s *Store) QueueRunRequest(minionFilename, requestID string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec("DELETE FROM run_queue_result WHERE minion_filename = ?", minionFilename); err != nil {
+	if _, err := tx.Exec("DELETE FROM run_queue_result WHERE resolved_at < ?", time.Now().Add(-24*time.Hour)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("INSERT OR REPLACE INTO run_queue (minion_filename, requested_at) VALUES (?, ?)", minionFilename, time.Now()); err != nil {
+	if _, err := tx.Exec(
+		"INSERT OR REPLACE INTO run_queue (minion_filename, requested_at, request_id) VALUES (?, ?, ?)",
+		minionFilename, time.Now(), requestID,
+	); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // RejectQueuedRun records that a queued request will NOT be executed and
-// removes it from the queue, atomically. A client waiting on the request
-// reads the outcome instead of mistaking the row's disappearance for a
-// claim: dropping work is never reported as success.
-func (s *Store) RejectQueuedRun(minionFilename, detail string) error {
+// removes it from the queue, atomically, scoped to the request id that was
+// actually queued. A client waiting on the request reads the outcome
+// instead of mistaking the row's disappearance for a claim: dropping work
+// is never reported as success.
+func (s *Store) RejectQueuedRun(minionFilename, requestID, detail string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(
-		"INSERT OR REPLACE INTO run_queue_result (minion_filename, outcome, detail, resolved_at) VALUES (?, 'rejected', ?, ?)",
-		minionFilename, detail, time.Now(),
+		"INSERT OR REPLACE INTO run_queue_result (request_id, minion_filename, outcome, detail, resolved_at) VALUES (?, ?, 'rejected', ?, ?)",
+		requestID, minionFilename, detail, time.Now(),
 	); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM run_queue WHERE minion_filename = ?", minionFilename); err != nil {
+	// Only the request this worker actually rejected is removed: a newer
+	// request for the same minion stays queued for the next tick.
+	if _, err := tx.Exec("DELETE FROM run_queue WHERE minion_filename = ? AND request_id = ?", minionFilename, requestID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // QueuedRunOutcome reports the terminal outcome recorded for a request, if
-// any, after the request left the queue.
-func (s *Store) QueuedRunOutcome(minionFilename string) (outcome, detail string, ok bool, err error) {
-	err = s.db.QueryRow("SELECT outcome, detail FROM run_queue_result WHERE minion_filename = ?", minionFilename).
+// any, after the request left the queue. A missing outcome is never
+// evidence that the request was claimed.
+func (s *Store) QueuedRunOutcome(requestID string) (outcome, detail string, ok bool, err error) {
+	err = s.db.QueryRow("SELECT outcome, detail FROM run_queue_result WHERE request_id = ?", requestID).
 		Scan(&outcome, &detail)
 	if err == sql.ErrNoRows {
 		return "", "", false, nil
@@ -382,6 +439,13 @@ func (s *Store) QueuedRunOutcome(minionFilename string) (outcome, detail string,
 
 func (s *Store) DequeueRun(minionFilename string) error {
 	_, err := s.db.Exec("DELETE FROM run_queue WHERE minion_filename = ?", minionFilename)
+	return err
+}
+
+// DequeueRunRequest removes exactly the request that was claimed, so a
+// retry enqueued meanwhile is not silently discarded.
+func (s *Store) DequeueRunRequest(minionFilename, requestID string) error {
+	_, err := s.db.Exec("DELETE FROM run_queue WHERE minion_filename = ? AND request_id = ?", minionFilename, requestID)
 	return err
 }
 
@@ -424,6 +488,56 @@ func (s *Store) GetRunQueue() ([]string, error) {
 	}
 
 	return queue, nil
+}
+
+// QueuedRun is one queued manual request.
+type QueuedRun struct {
+	Filename  string
+	RequestID string
+}
+
+// GetRunQueueEntries returns the queue with the request id of each row, so
+// a worker can resolve exactly the generation it claimed.
+func (s *Store) GetRunQueueEntries() ([]QueuedRun, error) {
+	rows, err := s.db.Query("SELECT minion_filename, request_id FROM run_queue ORDER BY requested_at ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var queue []QueuedRun
+	for rows.Next() {
+		var e QueuedRun
+		if err := rows.Scan(&e.Filename, &e.RequestID); err == nil {
+			queue = append(queue, e)
+		}
+	}
+	return queue, rows.Err()
+}
+
+// QueuedRequestState reports the queue row for a minion: whether anything
+// is queued, whether it is still inside the claim window, and which request
+// id currently holds it. A row carrying a different id means this caller's
+// request is no longer queued.
+func (s *Store) QueuedRequestState(minionFilename string) (present, fresh bool, requestID string, err error) {
+	var reqAtStr string
+	row := s.db.QueryRow("SELECT requested_at, request_id FROM run_queue WHERE minion_filename = ?", minionFilename)
+	if serr := row.Scan(&reqAtStr, &requestID); serr != nil {
+		if serr == sql.ErrNoRows {
+			return false, false, "", nil
+		}
+		return false, false, "", serr
+	}
+	parsed, perr := time.Parse(time.RFC3339Nano, reqAtStr)
+	if perr != nil {
+		parsed, perr = time.Parse("2006-01-02 15:04:05", reqAtStr)
+	}
+	if perr != nil {
+		parsed, perr = time.Parse("2006-01-02 15:04:05.999999999-07:00", reqAtStr)
+	}
+	if perr != nil {
+		return true, true, requestID, nil
+	}
+	return true, time.Since(parsed) < 2*time.Minute, requestID, nil
 }
 
 // RunQueueState reports whether a queued run is still present and whether

@@ -349,6 +349,19 @@ func DaemonAckPID() (int, bool) {
 	return pid, true
 }
 
+// DaemonAckGeneration returns the pid and boot token of the generation that
+// last published an acknowledgment. Empty token means an older binary.
+func DaemonAckGeneration() (pid int, token string, ok bool) {
+	pid, fields, _, ok := ackRecord()
+	if !ok {
+		return 0, "", false
+	}
+	if len(fields) >= 3 {
+		return pid, fields[1], true
+	}
+	return pid, "", true
+}
+
 // DaemonShutdownIntent reports that the recorded daemon has DECLARED its
 // death: its acknowledgment file carries this generation's pid with the
 // shutting-down state written at SIGTERM entry. A signal-pending sample

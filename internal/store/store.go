@@ -258,6 +258,22 @@ func (s *Store) MarkJobActive(minionFilename string) error {
 	return err
 }
 
+// RunStartedSince reports whether a run of this minion started at or after
+// since, according to the active_jobs ledger the engine writes when a run
+// actually begins (inside the pipeline, after any admission refusal). This
+// is the structured counterpart of the legacy log evidence: a scheduler
+// that predates outcome records still leaves this trace when it runs.
+func (s *Store) RunStartedSince(minionFilename string, since time.Time) bool {
+	var n int
+	if err := s.db.QueryRow(
+		"SELECT COUNT(*) FROM active_jobs WHERE minion_filename = ? AND started_at >= ?",
+		minionFilename, since,
+	).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}
+
 func (s *Store) MarkJobDone(minionFilename string) error {
 	_, err := s.db.Exec("DELETE FROM active_jobs WHERE minion_filename = ?", minionFilename)
 	return err
@@ -388,6 +404,23 @@ func (s *Store) QueueRunRequest(minionFilename, requestID string) error {
 	if _, err := tx.Exec("DELETE FROM run_queue_result WHERE resolved_at < ?", time.Now().Add(-24*time.Hour)); err != nil {
 		return err
 	}
+	// Whatever was queued for this minion is now unreachable: its waiter
+	// must be told so IN THE SAME TRANSACTION that replaces it, or that
+	// waiter infers its fate from a later row that is not its own
+	// (reviewer: replaced-gone / replaced-rejected).
+	var previous string
+	if err := tx.QueryRow("SELECT request_id FROM run_queue WHERE minion_filename = ?", minionFilename).Scan(&previous); err == nil {
+		if previous != "" && previous != requestID {
+			if _, err := tx.Exec(
+				"INSERT OR REPLACE INTO run_queue_result (request_id, minion_filename, outcome, detail, resolved_at) VALUES (?, ?, 'superseded', ?, ?)",
+				previous, minionFilename, "superseded by a newer request before it was claimed", time.Now(),
+			); err != nil {
+				return err
+			}
+		}
+	} else if err != sql.ErrNoRows {
+		return err
+	}
 	if _, err := tx.Exec(
 		"INSERT OR REPLACE INTO run_queue (minion_filename, requested_at, request_id) VALUES (?, ?, ?)",
 		minionFilename, time.Now(), requestID,
@@ -395,6 +428,40 @@ func (s *Store) QueueRunRequest(minionFilename, requestID string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// ClaimRun removes exactly one matching request and records that it was
+// claimed, atomically. claimed=false means no row matched (already taken,
+// superseded, or deleted): the caller must NOT dispatch. A delete that
+// fails or matches nothing is never turned into a dispatch (reviewer:
+// delete-abort ran a job five times and left the request queued).
+func (s *Store) ClaimRun(minionFilename, requestID string) (claimed bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec("DELETE FROM run_queue WHERE minion_filename = ? AND request_id = ?", minionFilename, requestID)
+	if err != nil {
+		return false, err
+	}
+	n, rerr := res.RowsAffected()
+	if rerr != nil {
+		return false, rerr
+	}
+	if n != 1 {
+		return false, nil
+	}
+	if _, err := tx.Exec(
+		"INSERT OR REPLACE INTO run_queue_result (request_id, minion_filename, outcome, detail, resolved_at) VALUES (?, ?, 'claimed', '', ?)",
+		requestID, minionFilename, time.Now(),
+	); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RejectQueuedRun records that a queued request will NOT be executed and

@@ -3,8 +3,8 @@
 package config
 
 import (
-	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,7 +20,7 @@ func TerminationPendingFor(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	status, err := os.ReadFile(filepath.Join(ProcRoot(), strconv.Itoa(pid), "status"))
 	if err != nil {
 		return false // no procfs (darwin) or process gone: nothing pending
 	}

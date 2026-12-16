@@ -870,6 +870,13 @@ func queueMinionRun(filename string) {
 	// id, so a later retry of the same minion cannot erase the result this
 	// waiter has not read yet.
 	requestID := store.NewRunRequestID()
+	// Evidence window for schedulers that cannot record outcomes: only lines
+	// appended AFTER this point can describe THIS request.
+	logOffset := int64(0)
+	if fi, statErr := os.Stat(config.LogPath); statErr == nil {
+		logOffset = fi.Size()
+	}
+	queueTime := time.Now()
 	if err := dbStore.QueueRunRequest(m.Filename, requestID); err != nil {
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("Failed to queue run: %v", err)))
 		os.Exit(1)
@@ -923,25 +930,11 @@ func queueMinionRun(filename string) {
 		var drainDeadline time.Time
 		for time.Now().Before(deadline) {
 			time.Sleep(50 * time.Millisecond)
-			// Non-destructive: GetRunQueue PURGES stale rows, so polling
-			// with it let expiry masquerade as a claim.
-			present, fresh, currentID, qerr := dbStore.QueuedRequestState(m.Filename)
-			if qerr == nil && !present {
-				// Gone within its freshness window: a scheduler either
-				// claimed it or refused it. A refusal must fail here.
-				failIfRejected(dbStore, requestID)
+			if rc, reason, decided := resolveRequest(dbStore, m.Filename, requestID, m.Name, queueTime, logOffset); decided {
+				if rc != 0 {
+					reportRequestCode(rc, reason)
+				}
 				return
-			}
-			if qerr == nil && present && currentID != requestID {
-				// Another request for this minion replaced ours before
-				// any scheduler claimed it. That is not our claim.
-				failIfRejected(dbStore, requestID)
-				fmt.Fprintln(os.Stderr, "The queued run was superseded by a newer request before a scheduler claimed it; nothing was executed by this invocation.")
-				os.Exit(1)
-			}
-			if qerr == nil && !fresh {
-				fmt.Fprintln(os.Stderr, "The queued run expired before any scheduler claimed it; nothing was executed. Retry once a scheduler is running.")
-				os.Exit(1)
 			}
 			if config.DaemonDying() && drainDeadline.IsZero() {
 				drainDeadline = time.Now().Add(45 * time.Second)
@@ -953,26 +946,21 @@ func queueMinionRun(filename string) {
 				break
 			}
 		}
-		// Still ours? Then no serving scheduler took it. Only a live,
-		// NON-dying owner may be trusted to claim it next tick; anything
-		// else falls through to the boot path below, and an unclaimed
-		// item with no owner is a failure, never a success.
-		present, fresh, currentID, qerr := dbStore.QueuedRequestState(m.Filename)
-		if qerr == nil && !present {
-			failIfRejected(dbStore, requestID)
-			return // claimed during the final sample
+		if rc, reason, decided := resolveRequest(dbStore, m.Filename, requestID, m.Name, queueTime, logOffset); decided {
+			if rc != 0 {
+				reportRequestCode(rc, reason)
+			}
+			return
 		}
-		if qerr == nil && present && currentID != requestID {
-			failIfRejected(dbStore, requestID)
-			fmt.Fprintln(os.Stderr, "The queued run was superseded by a newer request before a scheduler claimed it; nothing was executed by this invocation.")
-			os.Exit(1)
-		}
-		if qerr == nil && !fresh {
-			fmt.Fprintln(os.Stderr, "The queued run expired before any scheduler claimed it; nothing was executed. Retry once a scheduler is running.")
-			os.Exit(1)
-		}
-		if qerr == nil && present && config.DaemonOwnerProven() && !config.DaemonDying() {
-			return // healthy owner will claim it next tick
+		// Undecided after the window. The row's fate decides the message,
+		// but none of these is a claim: only a recorded outcome or an
+		// observed start is.
+		present, _, currentID, qerr := dbStore.QueuedRequestState(m.Filename)
+		switch {
+		case qerr == nil && present && currentID != requestID:
+			reportRequest("a newer request replaced it before a scheduler claimed it")
+		case qerr == nil && !present:
+			reportRequest("the scheduler removed it from the queue without dispatching or running it")
 		}
 	}
 
@@ -1010,29 +998,154 @@ func queueMinionRun(filename string) {
 			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("Scheduler daemon failed to confirm startup. The queued run stays queued and will execute on the next successful start."))
 			os.Exit(1)
 		}
+		// Boot readiness is not a request claim (reviewer: two sequential
+		// cold runs both exited 0 with one execution). The same
+		// request-scoped contract applies here: wait for THIS request's
+		// outcome, and fail if the scheduler we just started never took it.
+		bootDeadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(bootDeadline) {
+			if rc, reason, decided := resolveRequest(dbStore, m.Filename, requestID, m.Name, queueTime, logOffset); decided {
+				if rc != 0 {
+					reportRequestCode(rc, reason)
+				}
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		fmt.Fprintln(os.Stderr, "The scheduler was started but did not take the queued run; it stays queued. Nothing was executed by this invocation.")
+		os.Exit(1)
 	} else {
 		// A scheduler is running but did NOT claim our item within the
-		// window (only possible for a dying one that outlived its drain
-		// budget). Reporting success would be a phantom: fail explicitly.
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("A shutting-down scheduler did not take the queued run; it stays queued. Retry once the scheduler exits."))
+		// window. Reporting success would be a phantom: fail explicitly
+		// and leave the request queued, where the next tick can still
+		// pick it up.
+		if config.DaemonDying() {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("A shutting-down scheduler did not take the queued run; it stays queued. Retry once the scheduler exits."))
+		} else {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("The scheduler did not claim the queued run; it stays queued for the next tick. Nothing was executed by this invocation."))
+		}
 		os.Exit(1)
 	}
 }
 
-// failIfRejected fails the command when a queued request left the queue
-// because the scheduler REFUSED it. The row's disappearance is only a claim
-// when no outcome was recorded for THIS request id; a rejection is a failed
-// request, never a successful run.
-func failIfRejected(dbStore *store.Store, requestID string) {
-	outcome, detail, ok, err := dbStore.QueuedRunOutcome(requestID)
-	if err != nil || !ok || outcome != "rejected" {
-		return
+// queuedRunEvidence is what an uninstrumented scheduler leaves behind.
+// Dispatch, admission refusal and execution are DIFFERENT events: the
+// trigger line is written before the admission check (53cf57b run.go:397 vs
+// 441-445), so it cannot stand for execution.
+type queuedRunEvidence struct {
+	executed   bool // the pipeline started: active_jobs row newer than the request, or a completion line
+	dispatched bool // the trigger line was written
+	skipped    bool // admission refused: "already actively running"
+}
+
+// logEvidenceAfter scans only what the product log gained after logOffset,
+// so nothing written before this request can be mistaken for it.
+func logEvidenceAfter(name string, logOffset int64) (dispatched, skipped, finished bool) {
+	f, err := os.Open(config.LogPath)
+	if err != nil {
+		return false, false, false
 	}
-	if detail == "" {
-		detail = "the scheduler rejected the request"
+	defer f.Close()
+	if _, err := f.Seek(logOffset, io.SeekStart); err != nil {
+		return false, false, false
 	}
-	fmt.Fprintf(os.Stderr, "The queued run was not executed: %s.\n", detail)
+	buf, _ := io.ReadAll(io.LimitReader(f, 1<<20))
+	needle := "(" + name + ")"
+	for _, line := range strings.Split(string(buf), "\n") {
+		if !strings.Contains(line, needle) {
+			continue
+		}
+		switch {
+		case strings.Contains(line, "manual execution"):
+			dispatched = true
+		case strings.Contains(line, "Skipping execution"):
+			skipped = true
+		case strings.Contains(line, "Finished in") || strings.Contains(line, "Failed:"):
+			finished = true
+		}
+	}
+	return dispatched, skipped, finished
+}
+
+// collectEvidence answers "did anything happen, and was it execution?" for a
+// request whose row is gone.
+//
+// The trigger line is the DISPATCH RECEIPT for this request: it is written
+// when the scheduler takes the queued row. Everything downstream of it —
+// admission refusal, a start, a completion — describes a dispatch, and only
+// a dispatch can describe ours. Execution evidence with NO dispatch line is
+// some other run of the same minion (a job already in flight finishing
+// inside our window), and counting it made a request that was never
+// dispatched report success (reviewer: drop-during-prior).
+func collectEvidence(dbStore *store.Store, filename, name string, since time.Time, logOffset int64) queuedRunEvidence {
+	dispatched, skipped, finished := logEvidenceAfter(name, logOffset)
+	executed := finished || dbStore.RunStartedSince(filename, since)
+	return queuedRunEvidence{executed: executed, dispatched: dispatched, skipped: skipped}
+}
+
+// resolveRequest decides a queued request's fate from evidence about THAT
+// request. It returns an exit code, a reason, and whether it is decided:
+//
+//	0  a scheduler took it AND its execution was observed (or recorded)
+//	1  it did not run (rejected, superseded, expired, refused, or dropped)
+//	4  it was taken but execution cannot be confirmed (unverifiable)
+func resolveRequest(dbStore *store.Store, filename, requestID, name string, since time.Time, logOffset int64) (rc int, reason string, decided bool) {
+	if outcome, detail, ok, err := dbStore.QueuedRunOutcome(requestID); err == nil && ok {
+		switch outcome {
+		case "claimed":
+			return 0, "", true
+		case "superseded":
+			return 1, "a newer request for this minion replaced it before a scheduler claimed it", true
+		default:
+			if detail == "" {
+				detail = "the scheduler rejected the request"
+			}
+			return 1, detail, true
+		}
+	}
+	present, fresh, currentID, qerr := dbStore.QueuedRequestState(filename)
+	if qerr != nil {
+		return 0, "", false
+	}
+	if present && currentID == requestID && !fresh {
+		return 1, "it expired before any scheduler claimed it", true
+	}
+	if present {
+		return 0, "", false
+	}
+	// The row is gone and no outcome was recorded: an older scheduler took
+	// it. Only a dispatch of THIS request may be reported as success, and an
+	// explicit refusal outranks any execution evidence we cannot attribute:
+	// a refusal is addressed to our dispatch, a completion is not.
+	ev := collectEvidence(dbStore, filename, name, since, logOffset)
+	switch {
+	case !ev.dispatched:
+		return 1, "the scheduler removed it from the queue without dispatching it", true
+	case ev.skipped:
+		return 1, "a run of this minion was already in progress; this request started nothing", true
+	case ev.executed:
+		return 0, "", true
+	default:
+		return 4, "the scheduler dispatched it but this build cannot confirm it ran", true
+	}
+}
+
+// reportRequest prints the reason a request did not run and exits nonzero.
+func reportRequest(reason string) {
+	fmt.Fprintf(os.Stderr, "The queued run was not executed: %s.\n", reason)
 	os.Exit(1)
+}
+
+// reportRequestCode exits with the code that matches the evidence: 1 when the
+// request provably did not run, 4 when it was taken but this build cannot
+// confirm the outcome (the code `run -d` already uses for an unverifiable
+// record). Never 0 without evidence of execution.
+func reportRequestCode(rc int, reason string) {
+	if rc == 4 {
+		fmt.Fprintf(os.Stderr, "Unconfirmed: %s. Check `minion list` and the logs before assuming it ran.\n", reason)
+		os.Exit(4)
+	}
+	reportRequest(reason)
 }
 
 func logMessage(level, minionName, msg string) {
@@ -1106,6 +1219,10 @@ func runDaemon() {
 		fmt.Println("Another scheduler daemon already owns this state directory. Not starting a second one.")
 		os.Exit(3)
 	}
+	// This generation owns the lock from here on: a request left by an
+	// earlier ask must not shut it down, and a scheduler that was never
+	// running must not have its ask applied to a later one.
+	config.ClearStopRequest()
 
 	// Direct invocations must not run without coordination: every fleet
 	// sync and idle-exit decision takes the scheduler lock, and a daemon
@@ -1234,6 +1351,24 @@ func runDaemon() {
 	for {
 		select {
 		case <-ticker.C:
+			// An unverified `down` cannot prove which process owns the
+			// lifetime lock, so it asks instead of signalling. Honour the
+			// ask through the SAME shutdown path as SIGTERM (declare,
+			// drain, release) rather than a second, weaker exit.
+			if config.ConsumeStopRequest(os.Getpid(), bootToken) {
+				// Recheck pending work at CONSUMPTION time, not only when
+				// the ask was issued: work can arrive in between, and a
+				// scheduler that stops under a fresh queue strands it.
+				if pending, qerr := dbStore.GetRunQueue(); qerr == nil && len(pending) > 0 {
+					logMessage("WARN", "scheduler", "Stop request deferred: queued work is waiting.")
+					continue
+				}
+				select {
+				case sigChan <- syscall.SIGTERM:
+				default:
+				}
+				continue
+			}
 			syncFleet(daemonCtx, dbStore, c, scheduledJobs, activeCancels)
 			ranWork := processRunQueue(daemonCtx, dbStore, activeCancels)
 			if !ranWork {
@@ -1432,22 +1567,28 @@ func processRunQueue(ctx context.Context, dbStore *store.Store, activeCancels *s
 			_ = dbStore.RejectQueuedRun(filename, requestID, "the job is disabled in its YAML")
 			continue
 		}
-		logMessage("INFO", m.Name, "Triggering immediate manual execution from queue.")
-		// Execute in background routine so we don't block the 1s
-		// loop. Pre-register a claim marker SYNCHRONOUSLY: a SIGTERM
-		// landing between the dequeue below and the job's own
-		// registration would otherwise find no in-flight work and
-		// exit under a claimed-but-unstarted run.
+		// Register the in-flight marker BEFORE the durable claim: a SIGTERM
+		// landing between the claim and the goroutine would otherwise find
+		// no in-flight work and exit under a claimed-but-unstarted run.
 		claimKey := m.Filename + "#claim"
 		activeCancels.Store(claimKey, func() {})
+		// The claim is DURABLE and must match exactly one generation before
+		// anything is dispatched. A denied or unmatched delete leaves the
+		// request queued for the next tick and starts nothing — dispatching
+		// first made a refused claim run the job on every tick (reviewer:
+		// delete-abort).
+		claimed, cerr := dbStore.ClaimRun(filename, requestID)
+		if cerr != nil || !claimed {
+			activeCancels.Delete(claimKey)
+			logMessage("WARN", m.Name, "Queued run kept for the next tick: its claim could not be committed.")
+			continue
+		}
+		logMessage("INFO", m.Name, "Triggering immediate manual execution from queue.")
 		go func(name string, mm *config.MinionConfig) {
 			defer activeCancels.Delete(claimKey)
 			executeMinion(ctx, dbStore, mm, "manual", activeCancels)
 		}(m.Filename, m)
 		spawned = true
-		// The claim itself: removing exactly THIS request is what tells
-		// the waiting client it was taken. A retry queued meanwhile stays.
-		_ = dbStore.DequeueRunRequest(filename, requestID)
 	}
 	return spawned
 }

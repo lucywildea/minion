@@ -188,9 +188,21 @@ func killDaemonTarget(record string) {
 	// names a live process holding none of this state directory's
 	// scheduler resources — a copied record, a client, a recycled PID —
 	// is refused: no signal is sent and the record stays as evidence.
-	if auth, why := config.SignalAuthorityFor(pid); auth == config.SignalRefused {
+	switch auth, why := config.SignalAuthorityFor(pid); auth {
+	case config.SignalRefused:
 		unlock()
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(fmt.Sprintf("The recorded PID is alive but %s; refusing to signal it. The record was kept.", why)))
+		return
+	case config.SignalUnverified:
+		// Same rule as bare `down`: on a platform that cannot show which
+		// process owns the lock, ask the owner instead of signalling a pid
+		// taken from a record.
+		if !stopByRequest(pid) {
+			unlock()
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The platform cannot verify this process; a stop request was left and nothing was signalled. The record was kept."))
+			return
+		}
+		_ = os.Remove(config.PIDPath)
 		return
 	}
 
@@ -218,6 +230,50 @@ func killDaemonTarget(record string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// stopByRequest asks the scheduler of THIS record's generation to shut
+// itself down, then confirms that it actually went.
+//
+// This is the ONLY way an unverified `down` may act. Lock contention proves
+// that somebody holds the lock, not that the pid in a record holds it: a
+// stale record plus an unrelated process that happens to hold the lock
+// (shared or exclusive) would otherwise authorize killing an innocent pid
+// (reviewer: the fallback returned 0 and terminated a disposable child).
+// The ask names the generation it is addressed to, so a stale request can
+// never stop a successor, and success requires observing the shutdown.
+func stopByRequest(pid int) bool {
+	if !config.DaemonLockOwned() {
+		return false
+	}
+	// Address the request to the generation the ack describes, when there
+	// is one; a request that names the wrong pid or token is ignored by
+	// whoever consumes it.
+	token := ""
+	if ackPid, ackToken, ok := config.DaemonAckGeneration(); ok && ackPid == pid {
+		token = ackToken
+	}
+	if err := config.RequestStop(pid, token); err != nil {
+		return false
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		if !processAlive(pid) {
+			return true
+		}
+	}
+	return false
+}
+
+// processAlive reports whether pid currently exists, without sending it a
+// signal that could act on the process.
+func processAlive(pid int) bool {
+	probe, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return probe.Signal(syscall.Signal(0)) == nil
 }
 
 func killDaemon() {
@@ -268,11 +324,13 @@ func killDaemon() {
 		os.Exit(1)
 	case config.SignalUnverified:
 		if len(fields) < 2 {
-			ackPID, ok := config.DaemonAckPID()
-			if !ok || ackPID != pid || !config.DaemonLockHeld() {
-				fmt.Fprintf(os.Stderr, "Refusing to signal PID %d: this platform cannot verify the process and the record is not backed by this installation's boot handshake. The PID record was kept.\n", pid)
-				os.Exit(1)
+			if stopByRequest(pid) {
+				_ = os.Remove(config.PIDPath)
+				fmt.Println("The scheduler acknowledged the stop request and exited.")
+				return
 			}
+			fmt.Fprintf(os.Stderr, "Refusing to signal PID %d: this platform cannot prove which process owns the scheduler lock, so the record alone is not authority. A stop request was left; the PID record was kept.\n", pid)
+			os.Exit(1)
 		}
 	}
 

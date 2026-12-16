@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -169,10 +170,14 @@ func openResourceKinds(pid int) (kinds map[resourceKind]bool, readable bool) {
 	return kinds, true
 }
 
-// lockHolders returns the pids that own a flock on path according to
-// /proc/locks. known is false when the table or the file cannot be read —
-// "no evidence", never "nobody holds it".
-func lockHolders(path string) (pids []int, known bool) {
+// LockHolderPids returns the pids that own an EXCLUSIVE flock on path
+// according to /proc/locks. known is false when the table or the file
+// cannot be read — "no evidence", never "nobody holds it".
+//
+// The comparison is device + inode + mode: matching the inode alone can hit
+// a different filesystem's file, and matching a shared lock would treat a
+// reader as an owner.
+func LockHolderPids(path string) (pids []int, known bool) {
 	raw, err := os.ReadFile(filepath.Join(procRoot, "locks"))
 	if err != nil {
 		return nil, false
@@ -181,23 +186,30 @@ func lockHolders(path string) (pids []int, known bool) {
 	if err != nil {
 		return nil, false
 	}
-	ino, ok := inodeOf(fi)
+	dev, ino, ok := fileID(fi)
 	if !ok {
 		return nil, false
 	}
+	wantMajor, wantMinor := deviceNumbers(dev)
 	seen := make(map[int]bool, 2)
 	for _, line := range strings.Split(string(raw), "\n") {
 		f := strings.Fields(line)
 		// <id>: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<inode> <start> <end>
-		if len(f) < 6 || (f[1] != "FLOCK" && f[1] != "OFDLCK") {
+		// maj/min are hexadecimal; the inode is decimal.
+		if len(f) < 6 || (f[1] != "FLOCK" && f[1] != "OFDLCK") || f[3] != "WRITE" {
 			continue
 		}
 		parts := strings.Split(f[5], ":")
 		if len(parts) != 3 {
 			continue
 		}
+		major, merr := strconv.ParseUint(parts[0], 16, 32)
+		minor, nerr := strconv.ParseUint(parts[1], 16, 32)
 		got, perr := strconv.ParseUint(parts[2], 10, 64)
-		if perr != nil || got != ino {
+		if merr != nil || nerr != nil || perr != nil {
+			continue
+		}
+		if major != wantMajor || minor != wantMinor || got != ino {
 			continue
 		}
 		pid, perr := strconv.Atoi(f[4])
@@ -213,7 +225,7 @@ func lockHolders(path string) (pids []int, known bool) {
 // is false: this answer authorizes signalling and skipping a boot, so it
 // must be positive.
 func lockHeldBy(path string, pid int) bool {
-	pids, known := lockHolders(path)
+	pids, known := LockHolderPids(path)
 	if !known {
 		return false
 	}
@@ -232,7 +244,7 @@ func lifetimeLockHeld() bool {
 	if DaemonLockOwned() {
 		return true
 	}
-	pids, known := lockHolders(DaemonLockPath)
+	pids, known := LockHolderPids(DaemonLockPath)
 	return known && len(pids) > 0
 }
 
@@ -421,4 +433,51 @@ func SignalAuthorityFor(pid int) (SignalAuthority, string) {
 		return SignalAllowed, ""
 	}
 	return SignalRefused, "it does not serve this state directory (no lifetime lock, no scheduler command)"
+}
+
+// StopRequestPath is where an unverified `down` asks the scheduler holding
+// the lifetime lock to stop itself. It exists for platforms where this
+// build cannot prove WHICH process owns the lock: contending on the lock
+// proves only that somebody holds it, so the CLI must not signal the pid it
+// read from a record. It asks the owner instead.
+func StopRequestPath() string {
+	return filepath.Join(filepath.Dir(DaemonLockPath), "sched.stop")
+}
+
+// RequestStop leaves a durable stop request addressed to ONE generation:
+// the pid and boot token the record and ack describe. A scheduler only
+// honours a request that names its own generation, so a stale ask can never
+// stop a successor that inherited the state directory.
+func RequestStop(pid int, token string) error {
+	return os.WriteFile(StopRequestPath(), []byte(fmt.Sprintf("%d %s\n", pid, token)), 0600)
+}
+
+// ConsumeStopRequest reports whether a stop was requested for THIS
+// generation (matching pid, and matching boot token when the requester knew
+// one) and clears the file. A request addressed elsewhere is dropped
+// unheard, so it can neither be applied to the wrong scheduler nor linger.
+func ConsumeStopRequest(pid int, token string) bool {
+	b, err := os.ReadFile(StopRequestPath())
+	if err != nil {
+		return false
+	}
+	f := strings.Fields(string(b))
+	_ = os.Remove(StopRequestPath())
+	if len(f) == 0 {
+		return false
+	}
+	want, perr := strconv.Atoi(f[0])
+	if perr != nil || want != pid {
+		return false
+	}
+	if len(f) >= 2 && f[1] != "" && token != "" && f[1] != token {
+		return false
+	}
+	return true
+}
+
+// ClearStopRequest drops any request left over from a previous generation,
+// so a stale ask can never shut down a scheduler that was started later.
+func ClearStopRequest() {
+	_ = os.Remove(StopRequestPath())
 }

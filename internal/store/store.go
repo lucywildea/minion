@@ -77,6 +77,12 @@ func InitStore(dbPath string) (*Store, error) {
 		last_line_hash TEXT NOT NULL DEFAULT '',
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		PRIMARY KEY (file_path, minion_filename)
+	);
+	CREATE TABLE IF NOT EXISTS run_queue_result (
+		minion_filename TEXT PRIMARY KEY,
+		outcome TEXT NOT NULL,
+		detail TEXT NOT NULL DEFAULT '',
+		resolved_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);`
 
 	// DDL is a WRITE: running CREATE TABLE IF NOT EXISTS against a schema
@@ -100,9 +106,9 @@ func InitStore(dbPath string) (*Store, error) {
 // schemaTablesPresent reports whether every table this binary expects
 // already exists. Read-only.
 func schemaTablesPresent(db *sql.DB) (bool, error) {
-	want := []string{"scraped_pages", "discarded_urls", "active_jobs", "minion_status", "run_queue", "abort_queue", "chain_inbox", "character_state", "file_hashes"}
+	want := []string{"scraped_pages", "discarded_urls", "active_jobs", "minion_status", "run_queue", "abort_queue", "chain_inbox", "character_state", "file_hashes", "run_queue_result"}
 	var n int
-	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('scraped_pages','discarded_urls','active_jobs','minion_status','run_queue','abort_queue','chain_inbox','character_state','file_hashes')").Scan(&n); err != nil {
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('scraped_pages','discarded_urls','active_jobs','minion_status','run_queue','abort_queue','chain_inbox','character_state','file_hashes','run_queue_result')").Scan(&n); err != nil {
 		return false, err
 	}
 	return n == len(want), nil
@@ -134,17 +140,25 @@ func migrateSchema(db *sql.DB) error {
 	var count int
 	_ = db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pet_state'").Scan(&count)
 	if count > 0 {
-		// Only migrate when there is something to migrate: an EMPTY legacy
-		// pet_state table must not make every open a write. Under a held
-		// writer that INSERT waited out the busy window and turned `list`
-		// into a multi-second stall (reviewer: pet_state open).
-		var petRows int
-		_ = db.QueryRow("SELECT COUNT(*) FROM pet_state").Scan(&petRows)
-		if petRows > 0 {
-			_, _ = db.Exec(`
+		// Only migrate rows that are actually MISSING. An empty table must
+		// not write, and neither must an already-migrated one: a no-op
+		// INSERT still takes the write lock and turned `list` into a
+		// multi-second stall under a held writer (reviewer: pet_state
+		// open, pet-migrated). The COUNT is a plain read.
+		var missing int
+		if err := db.QueryRow(`
+			SELECT COUNT(*) FROM pet_state p
+			WHERE NOT EXISTS (SELECT 1 FROM character_state c WHERE c.minion_filename = p.minion_filename)
+		`).Scan(&missing); err != nil {
+			return fmt.Errorf("inspect pet_state: %w", err)
+		}
+		if missing > 0 {
+			if _, err := db.Exec(`
 				INSERT OR IGNORE INTO character_state (minion_filename, total_runs, total_matches, last_results, last_errors)
 				SELECT minion_filename, total_runs, total_matches, last_results, last_errors FROM pet_state
-			`)
+			`); err != nil {
+				return fmt.Errorf("migrate pet_state: %w", err)
+			}
 		}
 	}
 
@@ -312,8 +326,58 @@ func (s *Store) QueueRun(minionFilename string) error {
 	// the request time. Keeping a stale timestamp let a retried run expire
 	// inside the fresh boot's first tick and vanish silently (reviewer:
 	// retry-expired / retry-elapsed).
-	_, err := s.db.Exec("INSERT OR REPLACE INTO run_queue (minion_filename, requested_at) VALUES (?, ?)", minionFilename, time.Now())
-	return err
+	//
+	// The previous outcome is cleared in the SAME transaction: any result
+	// row observed after this insert was written by a scheduler handling
+	// THIS request, never by an earlier one.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("DELETE FROM run_queue_result WHERE minion_filename = ?", minionFilename); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO run_queue (minion_filename, requested_at) VALUES (?, ?)", minionFilename, time.Now()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RejectQueuedRun records that a queued request will NOT be executed and
+// removes it from the queue, atomically. A client waiting on the request
+// reads the outcome instead of mistaking the row's disappearance for a
+// claim: dropping work is never reported as success.
+func (s *Store) RejectQueuedRun(minionFilename, detail string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(
+		"INSERT OR REPLACE INTO run_queue_result (minion_filename, outcome, detail, resolved_at) VALUES (?, 'rejected', ?, ?)",
+		minionFilename, detail, time.Now(),
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM run_queue WHERE minion_filename = ?", minionFilename); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// QueuedRunOutcome reports the terminal outcome recorded for a request, if
+// any, after the request left the queue.
+func (s *Store) QueuedRunOutcome(minionFilename string) (outcome, detail string, ok bool, err error) {
+	err = s.db.QueryRow("SELECT outcome, detail FROM run_queue_result WHERE minion_filename = ?", minionFilename).
+		Scan(&outcome, &detail)
+	if err == sql.ErrNoRows {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return outcome, detail, true, nil
 }
 
 func (s *Store) DequeueRun(minionFilename string) error {
@@ -529,12 +593,32 @@ func (s *Store) ClearAllState() (int64, error) {
 	return total, nil
 }
 
+// ClearActiveJobs removes every running-job marker. A table that is already
+// empty is left untouched: a read-only command must not need a write lock
+// to observe that there is nothing to clear (reviewer: read-only under a
+// held writer waited out the busy timeout and failed on an empty DELETE).
 func (s *Store) ClearActiveJobs() error {
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM active_jobs").Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
 	_, err := s.db.Exec("DELETE FROM active_jobs")
 	return err
 }
 
+// ClearAbortQueue is ClearActiveJobs for the abort queue: same rule, same
+// reason.
 func (s *Store) ClearAbortQueue() error {
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM abort_queue").Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
 	_, err := s.db.Exec("DELETE FROM abort_queue")
 	return err
 }

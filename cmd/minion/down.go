@@ -184,20 +184,13 @@ func killDaemonTarget(record string) {
 		unlock()
 		return
 	}
-	// A record naming a LIVE process of another state directory is a
-	// copied/stale artifact: never signal it (reviewer: other-target).
-	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && config.ProcessProvablyForeign(pid) {
+	// Positive file evidence decides who may be signalled. A record that
+	// names a live process holding none of this state directory's
+	// scheduler resources — a copied record, a client, a recycled PID —
+	// is refused: no signal is sent and the record stays as evidence.
+	if auth, why := config.SignalAuthorityFor(pid); auth == config.SignalRefused {
 		unlock()
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded scheduler belongs to a different state directory; refusing to stop it."))
-		return
-	}
-
-	// A live PID reused by an unrelated process is not ours to signal:
-	// keep the record as evidence and say so, instead of killing a
-	// stranger (reviewer: round16 stale-client).
-	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && config.ProcessKnownNonMinion(pid) {
-		unlock()
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded PID is alive but is not a Minion scheduler; refusing to signal it. Remove the record manually if you are certain."))
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(fmt.Sprintf("The recorded PID is alive but %s; refusing to signal it. The record was kept.", why)))
 		return
 	}
 
@@ -233,50 +226,47 @@ func killDaemon() {
 		return
 	}
 
-	pidStr := strings.TrimSpace(string(pidBytes))
-	// PID files carry "pid" or "pid bootTime"; the boot time is the
-	// ownership proof that keeps a recycled PID from being signaled.
-	fields := strings.Fields(pidStr)
+	fields := strings.Fields(string(pidBytes))
 	if len(fields) == 0 {
 		return
 	}
-	pidStr = fields[0]
-	pid, err := strconv.Atoi(pidStr)
-	if err != nil {
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid <= 0 {
+		// Nothing named by the record can be verified, so nothing is
+		// signalled. The record stays as evidence instead of being
+		// deleted on a guess.
+		fmt.Fprintln(os.Stderr, "The scheduler PID record is unreadable; refusing to signal anything. Remove it manually if you are certain no scheduler is running.")
+		os.Exit(1)
+	}
+
+	// A process that is provably gone (or a zombie) is not signalled: the
+	// record is what is dead, and the kernel has already released its
+	// locks. Linux is the only platform whose probe sees zombies.
+	if runtime.GOOS == "linux" && config.ProbeProcessPID(pid) == config.DaemonProbeConfirmedDead {
 		_ = os.Remove(config.PIDPath)
 		return
 	}
 
-	// Ownership check BEFORE any signal: a reused PID must never be
-	// stopped by a stale record. Legacy pid-only records (and platforms
-	// without a probe) fall back to plain liveness, exactly as upstream.
-	if runtime.GOOS != "windows" && len(fields) > 1 && !config.VerifyRecordOwnership(pid, fields[1]) {
-		// Record no longer matches a live child process: refuse quietly.
-		_ = os.Remove(config.PIDPath)
-		return
-	}
-	// Same PID, same boot time, WRONG state directory: a record copied
-	// from another installation must never let `down` kill that
-	// installation's scheduler (reviewer: other-down). Zombies are
-	// exempt: they serve nothing and this path must still reap them.
-	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && config.ProcessProvablyForeign(pid) {
-		_ = os.Remove(config.PIDPath)
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded scheduler belongs to a different state directory; refusing to stop it."))
-		return
-	}
-
-	// A live PID reused by an unrelated process is not ours to signal:
-	// keep the record as evidence and say so, instead of killing a
-	// stranger (reviewer: round16 stale-client).
-	if runtime.GOOS != "windows" && config.ProbeProcessPID(pid) != config.DaemonProbeConfirmedDead && config.ProcessKnownNonMinion(pid) {
-		_ = os.Remove(config.PIDPath)
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("The recorded PID is alive but is not a Minion scheduler; refusing to signal it. Remove the record manually if you are certain."))
-		return
+	// Authority to signal comes from positive file evidence: only a
+	// process that provably holds this state directory's scheduler
+	// resources may be signalled. Where descriptor ownership is not
+	// observable (no procfs), the exact process the record names is the
+	// strongest available evidence and the record must verify.
+	switch auth, why := config.SignalAuthorityFor(pid); auth {
+	case config.SignalRefused:
+		fmt.Fprintf(os.Stderr, "Refusing to signal PID %d: %s. The PID record was kept; remove it manually if you are certain no scheduler is running.\n", pid, why)
+		os.Exit(1)
+	case config.SignalUnverified:
+		if len(fields) < 2 || !config.VerifyRecordOwnership(pid, fields[1]) {
+			fmt.Fprintf(os.Stderr, "Refusing to signal PID %d: the record cannot be verified on this platform. The PID record was kept.\n", pid)
+			os.Exit(1)
+		}
 	}
 
 	process, err := os.FindProcess(pid)
 	if err != nil {
-		_ = os.Remove(config.PIDPath)
+		// The process cannot be addressed at all: nothing to signal, and
+		// nothing was verified, so the record stays.
 		return
 	}
 
@@ -292,7 +282,7 @@ func killDaemon() {
 	}
 
 	if runtime.GOOS == "windows" {
-		exec.Command("taskkill", "/PID", pidStr).Run()
+		exec.Command("taskkill", "/PID", fields[0]).Run()
 	} else {
 		err = process.Signal(syscall.SIGTERM)
 	}

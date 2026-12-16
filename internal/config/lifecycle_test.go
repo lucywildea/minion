@@ -208,9 +208,17 @@ func TestDaemonRunningLockVisible(t *testing.T) {
 	}
 	oldPID := PIDPath
 	oldLock := DaemonLockPath
-	t.Cleanup(func() { PIDPath, DaemonLockPath = oldPID, oldLock })
-	PIDPath = t.TempDir() + "/scheduler.pid"
-	DaemonLockPath = t.TempDir() + "/daemon.lock"
+	oldSched := SchedLockPath
+	oldDB := DBPath
+	t.Cleanup(func() { PIDPath, DaemonLockPath, SchedLockPath, DBPath = oldPID, oldLock, oldSched, oldDB })
+	dir := t.TempDir()
+	PIDPath = dir + "/scheduler.pid"
+	DaemonLockPath = dir + "/daemon.lock"
+	// Identity is decided by the files a process holds open: redirect the
+	// whole state directory so the scan cannot observe the developer's own
+	// installation.
+	SchedLockPath = dir + "/sched.lock"
+	DBPath = dir + "/minion.db"
 
 	// Nothing at all: not running.
 	if DaemonRunning() {

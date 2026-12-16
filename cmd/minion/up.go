@@ -309,8 +309,12 @@ Usage:
 		}
 
 		if rowFailures > 0 {
-			fmt.Fprintf(os.Stderr, "%d minion(s) could not be activated.\n", rowFailures)
-			os.Exit(1)
+			// A batch that activated some rows and refused others is not
+			// a success: compensate the rows THIS invocation flipped
+			// (prior rows keep the activation they already earned) and
+			// only then exit nonzero. Exiting first left a phantom Up
+			// with no master behind it (reviewer: cold-busy).
+			rollback(fmt.Sprintf("Nothing was scheduled: %d minion(s) could not be activated.", rowFailures))
 		}
 
 		if startedCount == 0 {
@@ -461,26 +465,21 @@ Usage:
 	},
 }
 
+// isBusyErr reports whether err is SQLite's transient contention answer
+// (BUSY/LOCKED). Classification is by TYPE AND CODE, never by message
+// text: a trigger that raises ABORT with the text "database is locked by
+// policy" is a deterministic refusal, and retrying or compensating it as
+// contention would hide the policy decision.
+func isBusyErr(err error) bool {
+	return store.IsTransient(err)
+}
+
 // successorOwnsState reports that a daemon OTHER than our own spawned
 // child is provably serving this state directory: the lifetime lock is
 // taken, the pid record names a live process, and that process is not
 // the child this activation started (whose teardown must never be
 // mistaken for a successor — it can hold the lock for milliseconds
 // after death under load).
-func isBusyErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	// Substring "locked" also matches "blocked": a trigger RAISE(ABORT,
-	// 'activation blocked') must stay a deterministic refusal, not be
-	// reclassified as transient contention (reviewer: round16
-	// blocked-trigger).
-	return strings.Contains(msg, "database is locked") ||
-		strings.Contains(msg, "sqlite_busy") ||
-		strings.Contains(msg, "database is busy")
-}
-
 func successorOwnsState() bool {
 	if !config.DaemonLockOwned() {
 		return false

@@ -174,41 +174,97 @@ func TestUnsupportedPlatformNeverClassifiesDead(t *testing.T) {
 	}
 }
 
-// ProcessServesThisHome must reject a live process belonging to a DIFFERENT
-// state directory: a record copied between homes must never authorize
-// signaling the other installation's scheduler (reviewer: copied-space /
-// other-down / other-target).
-func TestProcessServesThisHomeRejectsForeignHome(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no /proc on windows")
+// Ownership is decided by the FILES a process holds open, never by its
+// HOME or its binary name. A foreign process is not ours; a same-HOME
+// process that holds none of the state directory's files is not ours
+// either; holding the state database makes a process a member (a client
+// unless it also runs a serving subcommand); a log file inside the state
+// tree confers nothing — which is exactly what keeps `rclone serve http`
+// and `tail -f minion.log` from being mistaken for schedulers.
+func TestProcessIdentityIsFileBased(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("descriptor identity is observable on linux only")
 	}
-	foreign := exec.Command("sleep", "30")
-	foreign.Env = append(os.Environ(), "HOME="+t.TempDir())
-	if err := foreign.Start(); err != nil {
+	requireProcfs(t)
+	dir := t.TempDir()
+	oldPID, oldAck, oldLock := PIDPath, AckPath, DaemonLockPath
+	oldSched, oldDB := SchedLockPath, DBPath
+	t.Cleanup(func() {
+		PIDPath, AckPath, DaemonLockPath = oldPID, oldAck, oldLock
+		SchedLockPath, DBPath = oldSched, oldDB
+	})
+	PIDPath = filepath.Join(dir, "minion.pid")
+	AckPath = filepath.Join(dir, "minion.ack")
+	DaemonLockPath = filepath.Join(dir, "daemon.lock")
+	SchedLockPath = filepath.Join(dir, "sched.lock")
+	DBPath = filepath.Join(dir, "minion.db")
+	if err := os.WriteFile(DBPath, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = foreign.Process.Kill(); _, _ = foreign.Process.Wait() }()
+	logPath := filepath.Join(dir, "minion.log")
+	if err := os.WriteFile(logPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	start := func(path string, extraEnv []string) *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command("sleep", "30")
+		cmd.Env = append(os.Environ(), extraEnv...)
+		if path != "" {
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd.ExtraFiles = []*os.File{f}
+			defer f.Close()
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+		return cmd
+	}
+	member := func(pid int) bool {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			role, ours := classifyForHome(pid)
+			if ours {
+				if role != RoleClient {
+					t.Fatalf("a non-serving file holder must be a client, got role %v", role)
+				}
+				return true
+			}
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	foreign := start("", []string{"HOME=" + t.TempDir()})
 	if _, ours := classifyForHome(foreign.Process.Pid); ours {
 		t.Fatal("process of a foreign HOME was classified as ours")
 	}
 	if ProcessServesThisHome(foreign.Process.Pid) {
-		t.Fatal("foreign process was treated as serving this home")
+		t.Fatal("foreign process was treated as serving this state directory")
 	}
 
-	same := exec.Command("sleep", "30")
-	same.Env = os.Environ()
-	if err := same.Start(); err != nil {
-		t.Fatal(err)
+	same := start("", nil)
+	if member(same.Process.Pid) {
+		t.Fatal("a same-HOME process holding none of the state directory's files was classified as ours")
 	}
-	defer func() { _ = same.Process.Kill(); _, _ = same.Process.Wait() }()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if _, ours := classifyForHome(same.Process.Pid); ours {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("same-HOME process never classified as ours")
-		}
-		time.Sleep(10 * time.Millisecond)
+
+	holder := start(DBPath, nil)
+	if !member(holder.Process.Pid) {
+		t.Fatal("a process holding the state database was not classified as ours")
+	}
+	if ProcessServesThisHome(holder.Process.Pid) {
+		t.Fatal("a database holder that runs no serving subcommand was treated as a scheduler")
+	}
+
+	logHolder := start(logPath, nil)
+	if member(logHolder.Process.Pid) {
+		t.Fatal("a log file inside the state tree must not confer ownership")
 	}
 }

@@ -13,10 +13,18 @@ func withStateDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	oldPID, oldAck, oldLock := PIDPath, AckPath, DaemonLockPath
-	t.Cleanup(func() { PIDPath, AckPath, DaemonLockPath = oldPID, oldAck, oldLock })
+	oldSched, oldDB := SchedLockPath, DBPath
+	t.Cleanup(func() {
+		PIDPath, AckPath, DaemonLockPath = oldPID, oldAck, oldLock
+		SchedLockPath, DBPath = oldSched, oldDB
+	})
 	PIDPath = filepath.Join(dir, "minion.pid")
 	AckPath = filepath.Join(dir, "minion.ack")
 	DaemonLockPath = filepath.Join(dir, "daemon.lock")
+	// Identity is decided by the files a process holds open, so the whole
+	// state directory must be redirected — not just the pid/lock paths.
+	SchedLockPath = filepath.Join(dir, "sched.lock")
+	DBPath = filepath.Join(dir, "minion.db")
 	return dir
 }
 

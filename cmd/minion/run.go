@@ -923,7 +923,9 @@ func queueMinionRun(filename string) {
 			// with it let expiry masquerade as a claim.
 			present, fresh, qerr := dbStore.RunQueueState(m.Filename)
 			if qerr == nil && !present {
-				// Gone within its freshness window: a scheduler claimed it.
+				// Gone within its freshness window: a scheduler either
+				// claimed it or refused it. A refusal must fail here.
+				rejectIfRecorded(dbStore, m.Filename)
 				return
 			}
 			if qerr == nil && !fresh {
@@ -946,6 +948,7 @@ func queueMinionRun(filename string) {
 		// item with no owner is a failure, never a success.
 		present, fresh, qerr := dbStore.RunQueueState(m.Filename)
 		if qerr == nil && !present {
+			rejectIfRecorded(dbStore, m.Filename)
 			return // claimed during the final sample
 		}
 		if qerr == nil && !fresh {
@@ -998,6 +1001,22 @@ func queueMinionRun(filename string) {
 		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("A shutting-down scheduler did not take the queued run; it stays queued. Retry once the scheduler exits."))
 		os.Exit(1)
 	}
+}
+
+// rejectIfRecorded fails the command when a queued request left the queue
+// because the scheduler REFUSED it. The row's disappearance is only a claim
+// when no outcome was recorded; a rejection is a failed request, never a
+// successful run.
+func rejectIfRecorded(dbStore *store.Store, filename string) {
+	outcome, detail, ok, err := dbStore.QueuedRunOutcome(filename)
+	if err != nil || !ok || outcome != "rejected" {
+		return
+	}
+	if detail == "" {
+		detail = "the scheduler rejected the request"
+	}
+	fmt.Fprintf(os.Stderr, "The queued run was not executed: %s.\n", detail)
+	os.Exit(1)
 }
 
 func logMessage(level, minionName, msg string) {
@@ -1107,8 +1126,20 @@ func runDaemon() {
 	}
 	defer dbStore.Close()
 
-	_ = dbStore.ClearActiveJobs()
-	_ = dbStore.ClearAbortQueue()
+	// Essential cleanup happens BEFORE the handshake. A scheduler that
+	// booted over an undeletable orphaned job row would dequeue work and
+	// silently skip it as "already running" while claiming readiness — so
+	// cleanup failure is a failed boot, never a warning.
+	if err := dbStore.ClearActiveJobs(); err != nil {
+		fmt.Fprintf(os.Stderr, "Scheduler boot: orphaned job records could not be cleared (%v); refusing to serve.\n", err)
+		_ = dbStore.Close()
+		_ = os.Remove(config.PIDPath)
+		config.ReleaseDaemonLock()
+		os.Exit(7)
+	}
+	if err := dbStore.ClearAbortQueue(); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: the abort queue could not be cleared: %v\n", err)
+	}
 
 	// Boot handshake: the store is up and the fleet is about to be
 	// synced. Written only AFTER initialization so a child that dies
@@ -1257,6 +1288,13 @@ func runDaemon() {
 			// exit code can tell them apart. Exit 6 is that signature;
 			// direct invocations keep the polite exit 0.
 			if daemonSpawnedThisProcess {
+				// os.Exit skips deferred cleanup: remove the record this
+				// process wrote and hand the lifetime lock back BEFORE
+				// dying, so the next reader sees a directory with no
+				// owner rather than a PID record pointing at a corpse.
+				_ = dbStore.Close()
+				_ = os.Remove(config.PIDPath)
+				config.ReleaseDaemonLock()
 				os.Exit(6)
 			}
 			return
@@ -1358,30 +1396,40 @@ func processRunQueue(ctx context.Context, dbStore *store.Store, activeCancels *s
 	spawned := false
 	for _, filename := range queue {
 		m, err := config.LoadMinion(filename)
+		if err != nil {
+			// The request can never execute. Record the refusal so the
+			// waiting client fails; deleting the row silently made it
+			// report success for work that was dropped.
+			logMessage("WARN", filename, fmt.Sprintf("Queued run rejected: %v", err))
+			_ = dbStore.RejectQueuedRun(filename, "the minion configuration could not be loaded")
+			continue
+		}
 		// A queued run is consent for the job AS CONFIGURED NOW. If the
 		// operator disabled it while the request waited, executing it
 		// would resurrect work they explicitly turned off (reviewer:
-		// round15 aged-disabled). Drop the stale intent instead.
-		if err == nil && m.Enabled != nil && !*m.Enabled {
+		// round15 aged-disabled). Drop the stale intent — and say so to
+		// the client instead of letting the row's disappearance look
+		// like a claim.
+		if m.Enabled != nil && !*m.Enabled {
 			logMessage("WARN", m.Name, "Queued run dropped: the job is disabled.")
-			_ = dbStore.DequeueRun(filename)
+			_ = dbStore.RejectQueuedRun(filename, "the job is disabled in its YAML")
 			continue
 		}
-		if err == nil {
-			logMessage("INFO", m.Name, "Triggering immediate manual execution from queue.")
-			// Execute in background routine so we don't block the 1s
-			// loop. Pre-register a claim marker SYNCHRONOUSLY: a SIGTERM
-			// landing between the dequeue above and the job's own
-			// registration would otherwise find no in-flight work and
-			// exit under a claimed-but-unstarted run.
-			claimKey := m.Filename + "#claim"
-			activeCancels.Store(claimKey, func() {})
-			go func(name string, mm *config.MinionConfig) {
-				defer activeCancels.Delete(claimKey)
-				executeMinion(ctx, dbStore, mm, "manual", activeCancels)
-			}(m.Filename, m)
-			spawned = true
-		}
+		logMessage("INFO", m.Name, "Triggering immediate manual execution from queue.")
+		// Execute in background routine so we don't block the 1s
+		// loop. Pre-register a claim marker SYNCHRONOUSLY: a SIGTERM
+		// landing between the dequeue below and the job's own
+		// registration would otherwise find no in-flight work and
+		// exit under a claimed-but-unstarted run.
+		claimKey := m.Filename + "#claim"
+		activeCancels.Store(claimKey, func() {})
+		go func(name string, mm *config.MinionConfig) {
+			defer activeCancels.Delete(claimKey)
+			executeMinion(ctx, dbStore, mm, "manual", activeCancels)
+		}(m.Filename, m)
+		spawned = true
+		// The claim itself: removing the row is what tells the waiting
+		// client (and any other launcher) that this request was taken.
 		_ = dbStore.DequeueRun(filename)
 	}
 	return spawned

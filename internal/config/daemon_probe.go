@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -310,68 +309,30 @@ func daemonDoneAck() bool {
 
 // DaemonOwnerProven reports evidence that a scheduler is provably serving
 // this state directory right now: the lifetime lock is held by a live
-// process, or the probe classifies the recorded process as Alive — and no
-// finished idle-exit ack is published. A present PID file on a
+// process, or a legacy (record-less) daemon is holding this directory's
+// database while running a serving subcommand. A present PID file on a
 // probe-Unsupported platform is deliberately NOT proof: it cannot be
 // evidence to skip a boot or refuse an explicit start.
 func DaemonOwnerProven() bool {
 	if daemonDoneAck() {
 		return false
 	}
+	// The lifetime lock is the kernel's own answer: exactly one process
+	// can hold it, and it is released only when that process dies.
 	if DaemonLockOwned() {
 		return true
 	}
-	// A serving scheduler of this home is an owner even when it writes no
-	// record at all (legacy daemons): adoption and launch gates must see
-	// it, not just DaemonRunning (reviewer: `up` booted a second master
-	// beside a legacy daemon whose PID file was lost).
+	// A legacy daemon (a release that predates the lifetime lock) is
+	// recognisable by the files it holds, not by its name or HOME.
 	if scanHomeServers() == HomeScanServer {
 		return true
 	}
-	// The probe says Alive — but a bare liveness signal answers success
-	// for an UNREAPED ZOMBIE (round-10 review finding). Ownership is
-	// only proven when the recorded pid's answer is definitive (a
-	// procfs-backed read that sees zombies and verifies the recorded
-	// boot time): a signal-only platform's Alive proves nothing without
-	// the lifetime lock.
-	if ProbeDaemonState() != DaemonProbeAlive {
-		return false
+	// No procfs: descriptor ownership cannot be observed, so a live
+	// recorded pid is the strongest evidence this platform offers.
+	if !procfsAvailable() && PIDFilePresent() && ProbeDaemonState() == DaemonProbeAlive {
+		return true
 	}
-	raw, err := os.ReadFile(PIDPath)
-	if err != nil {
-		return false
-	}
-	fields := strings.Fields(string(raw))
-	if len(fields) == 0 {
-		return false
-	}
-	// A pid-only record (no boot time) cannot bind identity by itself:
-	// any live pid answers "alive" (reviewer's bare-reused case — the
-	// record named an unrelated live process). Accept it only when that
-	// live process is recognizably a Minion binary (pre-boot-time daemons
-	// wrote pid-only records and must keep being adopted); a foreign or
-	// unreadable process stays unproven, and boot paths refuse.
-	pid, perr := strconv.Atoi(fields[0])
-	if perr != nil || pid <= 0 {
-		return false
-	}
-	if pid == os.Getpid() {
-		// The record names THIS process: a daemon asking whether
-		// "another owner" exists must not count itself (it just took
-		// the lifetime lock and wrote its own record).
-		return false
-	}
-	if len(fields) < 2 {
-		return minionServesHome(pid)
-	}
-	grade, definitive := ProbeProcessPIDGrade(pid)
-	if grade != DaemonProbeAlive || !definitive {
-		return false
-	}
-	// Liveness of the recorded pid does not establish WHICH state
-	// directory it serves: a copied two-field record naming another
-	// home's daemon must not be adopted here (reviewer's home-copy case).
-	return minionServesHome(pid)
+	return false
 }
 
 // DaemonShutdownIntent reports that the recorded daemon has DECLARED its
@@ -423,158 +384,58 @@ const (
 	RoleServer
 )
 
-// servingVerbs are the subcommands that make a process an actual scheduler.
-// A TUI or a one-shot CLI carries none of them, so an open UI can never be
-// mistaken for an owner (reviewer: an idle TUI blocked `run` and suppressed
-// repair without any scheduler existing).
-var servingVerbs = map[string]bool{"daemon": true, "run": true, "serve": true}
-
-func normalizeHomePath(p string) string {
-	if p == "" {
-		return ""
-	}
-	return filepath.Clean(p)
+// procfsAvailable reports whether process descriptors are observable on
+// this platform (a readable self stat implies a usable /proc).
+func procfsAvailable() bool {
+	_, _, status := procBootTime(os.Getpid())
+	return status != procReadError
 }
 
-// stateHomeRoot is the HOME a daemon serving THIS state directory runs
-// with: the directory that contains .config/minion. Paths are normalized,
-// so a daemon whose HOME carries a trailing slash is still recognised
-// (reviewer: raw comparison missed it and repair erased a live schedule).
-func stateHomeRoot() string {
-	cfgDir := filepath.Dir(DaemonLockPath)
-	return filepath.Clean(filepath.Dir(filepath.Dir(cfgDir)))
-}
-
-// holdsHomeArtifacts reports whether pid has an open handle on this
-// state directory (the lifetime lock, the schedule lock or the DB). A
-// serving scheduler holds at least one for its whole life; an unrelated
-// program that merely accepts a "serve" verb and a shared HOME does not
-// (reviewer: rclone serve http).
-func holdsHomeArtifacts(pid int) bool {
-	// Only the state directory itself counts. The bare HOME is too broad:
-	// rclone with --log-file or a redirected stderr holds fds under HOME
-	// and would be mistaken for a scheduler again (reviewer: round16
-	// rclone-log / rclone-fd).
-	dir := normalizeHomePath(filepath.Dir(DaemonLockPath))
-	if dir == "" || dir == "." {
-		return false
-	}
-	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		link, lerr := os.Readlink(filepath.Join(fmt.Sprintf("/proc/%d/fd", pid), e.Name()))
-		if lerr != nil {
-			continue
-		}
-		if strings.HasPrefix(normalizeHomePath(link), dir) {
-			return true
-		}
-	}
-	return false
-}
-
-// classifyForHome inspects pid: does it belong to this home, and is it a
-// serving scheduler or a client? A process running with a different HOME is
-// never ours, whatever its binary is called.
+// classifyForHome inspects pid and decides whether it belongs to this
+// state directory, and whether it is a serving scheduler or a client.
+//
+// Membership is decided by the FILES the process holds open, never by its
+// HOME, its binary name or a path prefix. That is what makes a symlinked
+// state directory and a renamed legacy daemon work, while a log file
+// anywhere in the tree (`rclone serve http`, `tail -f minion.log`) stays
+// irrelevant. An unreadable descriptor table is absence of evidence: the
+// process is reported as not ours, and every action that follows is still
+// arbitrated by the lifetime lock.
 func classifyForHome(pid int) (ProcessRole, bool) {
-	if pid <= 0 || pid == os.Getpid() {
+	kinds, readable := openResourceKinds(pid)
+	if !readable || len(kinds) == 0 {
 		return RoleUnknown, false
 	}
-	want := normalizeHomePath(stateHomeRoot())
-	if want == "" {
-		return RoleUnknown, false
+	// The lifetime lock is held by exactly one serving scheduler for its
+	// whole life.
+	if kinds[resourceLifetime] {
+		return RoleServer, true
 	}
-	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
-	if err != nil {
-		// Cannot tell whose process this is. If it even looks like a
-		// Minion, that is NOT evidence of absence: report an ours-but-
-		// unknown process so destructive decisions stay blocked.
-		if exe, eerr := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); eerr == nil &&
-			strings.Contains(strings.ToLower(filepath.Base(exe)), "minion") {
-			return RoleUnknown, true
-		}
-		return RoleUnknown, false
-	}
-	home := ""
-	for _, kv := range strings.Split(string(env), "\x00") {
-		if strings.HasPrefix(kv, "HOME=") {
-			home = strings.TrimPrefix(kv, "HOME=")
-			break
-		}
-	}
-	if normalizeHomePath(home) != want {
-		return RoleUnknown, false
-	}
-	cmdline, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if cerr != nil || len(cmdline) == 0 {
-		return RoleUnknown, true
-	}
-	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
-	// Only the FIRST non-flag argument is a subcommand. Scanning every
-	// argument let an unrelated program invoked as `python worker.py serve`
-	// count as a scheduler and block real boots (reviewer: other-serve).
-	verb := ""
-	for _, a := range args[1:] {
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		verb = a
-		break
-	}
-	corroborated := holdsHomeArtifacts(pid)
-	if !corroborated {
-		if exe, eerr := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); eerr == nil &&
-			strings.Contains(strings.ToLower(filepath.Base(exe)), "minion") {
-			corroborated = true
-		}
-	}
-	for _, a := range []string{verb} {
-		if a == "daemon" || a == "serve" {
-			// The verb alone is not enough: `rclone serve http` in the
-			// same HOME must never count as a scheduler (reviewer:
-			// round15 rclone). Classify it as a CLIENT: clients never
-			// block repair and never get adopted, so the UI and CLI
-			// proceed normally instead of stalling silently. A renamed
-			// legacy daemon is still recognised as a server because it
-			// holds this home's lock/DB.
-			if corroborated {
-				return RoleServer, true
-			}
-			return RoleClient, true
-		}
-		if a == "run" {
-			// `run` is BOTH the one-shot launcher (a client that boots a
-			// detached child and exits) and the serving daemon child.
-			// The child is invoked bare (`minion run`, env-marked in this
-			// build; also every older release), while a launcher always
-			// names at least one schedule file (`minion run example`).
-			// Counting the launcher made every boot see its own parent
-			// as an owner (reviewer: ui-cli); ignoring bare `run` made a
-			// live legacy daemon invisible (reviewer: legacy-lost).
-			if strings.Contains(string(env), "MINION_DAEMON_SPAWNED=1") || (len(args) == 2 && corroborated) {
-				return RoleServer, true
-			}
-			continue
-		}
+	// A legacy daemon keeps no lifetime lock. It is identified by the
+	// database handle it serves from plus its serving subcommand; an
+	// unrelated `serve` in the same HOME holds neither this database nor
+	// any lock, and an open TUI or one-shot CLI is a client.
+	if kinds[resourceDatabase] && servingCommand(pid) {
+		return RoleServer, true
 	}
 	return RoleClient, true
 }
 
-// HomeScanResult is the outcome of looking for servers of this home.
+// HomeScanResult is the outcome of looking for servers of this state
+// directory.
 type HomeScanResult int
 
 const (
-	// HomeScanInconclusive: at least one process serving this home exists
-	// that could not be classified. Absence of proof is not proof of
-	// absence — no destructive decision may rest on this.
+	// HomeScanInconclusive: at least one process serving this state
+	// directory exists that could not be classified. Absence of proof is
+	// not proof of absence — no destructive decision may rest on this.
 	HomeScanInconclusive HomeScanResult = iota
 	HomeScanNoServer
 	HomeScanServer
 )
 
-// scanHomeServers looks for serving schedulers of THIS home in /proc.
+// scanHomeServers looks for serving schedulers of THIS state directory in
+// /proc.
 func scanHomeServers() HomeScanResult {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -595,10 +456,10 @@ func scanHomeServers() HomeScanResult {
 		case RoleServer:
 			return HomeScanServer
 		case RoleClient:
-			// An open TUI or a one-shot CLI in this home is NOT a serving
-			// scheduler and must not block repair — treating clients as
-			// "inconclusive" kept a dead generation's rows alive and let
-			// the next boot resurrect them (reviewer: ui-missing).
+			// An open TUI or a one-shot CLI in this directory is not a
+			// serving scheduler and must not block repair — treating
+			// clients as "inconclusive" kept a dead generation's rows
+			// alive and let the next boot resurrect them.
 		default:
 			result = HomeScanInconclusive
 		}
@@ -607,8 +468,8 @@ func scanHomeServers() HomeScanResult {
 }
 
 // minionServesHome reports whether pid is a serving scheduler for THIS
-// state directory: same home AND a serving subcommand, never merely a
-// process named `minion`.
+// state directory: it holds this directory's lifetime lock (or, for a
+// legacy release, its database while running a serving subcommand).
 func minionServesHome(pid int) bool {
 	role, ours := classifyForHome(pid)
 	return ours && role == RoleServer
@@ -619,72 +480,15 @@ func minionServesHome(pid int) bool {
 func ServingSchedulerForHome() bool { return scanHomeServers() == HomeScanServer }
 
 // ProcessServesThisHome reports whether pid is a serving scheduler for this
-// state directory (same HOME + serving subcommand).
+// state directory (file ownership + serving subcommand).
 func ProcessServesThisHome(pid int) bool { return minionServesHome(pid) }
 
-// ProcessProvablyForeign reports whether pid's OWNERSHIP is readable and
-// names a DIFFERENT state directory. Unreadable evidence (no procfs, denied
-// environ) is NOT proof of foreignness: a platform that cannot verify
-// ownership must fall back to the recorded PID rather than refuse to stop
-// its own scheduler (reviewer: round16 noproc down-own).
-func ProcessProvablyForeign(pid int) bool {
-	if pid <= 0 || pid == os.Getpid() {
-		return false
-	}
-	want := normalizeHomePath(stateHomeRoot())
-	if want == "" {
-		return false
-	}
-	env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
-	if err != nil {
-		return false
-	}
-	home := ""
-	for _, kv := range strings.Split(string(env), "\x00") {
-		if strings.HasPrefix(kv, "HOME=") {
-			home = strings.TrimPrefix(kv, "HOME=")
-			break
-		}
-	}
-	if home == "" {
-		return false
-	}
-	return normalizeHomePath(home) != want
-}
-
-// ProcessKnownNonMinion reports whether readable evidence says pid is a
-// live process that is NOT a Minion (no state-dir handles, no Minion exe,
-// no daemon marker). Unreadable evidence returns false: a platform without
-// procfs must fall back to the recorded PID, never claim proof it lacks
-// (reviewer: round16 stale-client vs noproc down-own).
-func ProcessKnownNonMinion(pid int) bool {
-	if pid <= 0 || pid == os.Getpid() {
-		return false
-	}
-	env, envErr := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
-	exe, exeErr := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	if envErr != nil || exeErr != nil {
-		return false
-	}
-	if strings.Contains(string(env), "MINION_DAEMON_SPAWNED=1") {
-		return false
-	}
-	if strings.Contains(strings.ToLower(filepath.Base(exe)), "minion") {
-		return false
-	}
-	return !holdsHomeArtifacts(pid)
-}
-
-// ProcessBelongsToHome reports whether pid belongs to this state directory
-// (same HOME) regardless of role. Signalling decisions use this: a
-// foreground master recorded in our own pid file is ours even though its
-// argv looks like a client (reviewer: round15 down-flag).
-func ProcessBelongsToHome(pid int) bool { _, ours := classifyForHome(pid); return ours }
-
-// liveMinionServesHome reports whether a serving scheduler for this home is
-// alive. Clients (an open TUI, a one-shot CLI) do not count.
-func liveMinionServesHome() bool {
-	return scanHomeServers() == HomeScanServer
+// ProcessBelongsToHome reports whether pid holds any of this state
+// directory's files, regardless of role. Signalling decisions use the
+// stricter SignalAuthorityFor: membership alone is not permission.
+func ProcessBelongsToHome(pid int) bool {
+	kinds, readable := openResourceKinds(pid)
+	return readable && len(kinds) > 0
 }
 
 // VerifiedDeadState narrows the daemon probe to the ONLY classification

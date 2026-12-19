@@ -8,7 +8,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/robfig/cron/v3"
-	
+
 	"minion/internal/character"
 	"minion/internal/engine"
 )
@@ -21,18 +21,18 @@ var (
 	colorError   = lipgloss.Color("9")
 	colorActive  = lipgloss.Color("13")
 
-	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(colorNormal)
-	dirtyStyle    = lipgloss.NewStyle().Bold(true).Foreground(colorError)
-	borderStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
-	
+	titleStyle  = lipgloss.NewStyle().Bold(true).Foreground(colorNormal)
+	dirtyStyle  = lipgloss.NewStyle().Bold(true).Foreground(colorError)
+	borderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+
 	headerStyle   = lipgloss.NewStyle().Foreground(colorMuted).Bold(true)
 	selectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("232")).Background(colorAccent).Bold(true).Padding(0, 1)
 	normalStyle   = lipgloss.NewStyle().Foreground(colorNormal).Padding(0, 1)
 	labelStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
 	subLabelStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
 	mutedStyle    = lipgloss.NewStyle().Foreground(colorMuted)
-	
-	paneStyle     = lipgloss.NewStyle().Padding(0, 1)
+
+	paneStyle = lipgloss.NewStyle().Padding(0, 1)
 
 	cardBase = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
@@ -61,29 +61,31 @@ func getStepColor(stepType string) lipgloss.Color {
 }
 
 var subFields = map[string]bool{
-	"FromMatch":        true,
-	"FromRender":       true,
-	"FromLimit":        true,
-	"FromFile":         true,
-	"DeliverMarkdown":  true,
-	"DeliverUsername":  true,
-	"DeliverPassword":  true,
-	"DeliverMethod":    true,
-	"DeliverHeaders":   true,
-	"DeliverPayload":   true,
-	"DeliverCapacity":  true,
-	"ReportMarkdown":   true,
-	"ReportUsername":   true,
+	"FromMatch":       true,
+	"FromRender":      true,
+	"FromLimit":       true,
+	"FromFile":        true,
+	"DeliverMarkdown": true,
+	"DeliverUsername": true,
+	"DeliverPassword": true,
+	"DeliverMethod":   true,
+	"DeliverHeaders":  true,
+	"DeliverPayload":  true,
+	"DeliverCapacity": true,
+	"ReportMarkdown":  true,
+	"ReportUsername":  true,
 	"ReportPassword":  true,
-	"ReportMethod":     true,
-	"ReportHeaders":    true,
-	"ReportPayload":    true,
-	"ReportCapacity":   true,
+	"ReportMethod":    true,
+	"ReportHeaders":   true,
+	"ReportPayload":   true,
+	"ReportCapacity":  true,
 }
 
 func contentHeight(avail int) (_, h int) {
 	h = avail
-	if h < 3 { h = 3 }
+	if h < 3 {
+		h = 3
+	}
 	return
 }
 
@@ -93,9 +95,13 @@ func (m model) View() string {
 	}
 
 	contentW := m.width - 2
-	if contentW < 0 { contentW = 0 }
+	if contentW < 0 {
+		contentW = 0
+	}
 	innerW := contentW - 2
-	if innerW < 0 { innerW = 0 }
+	if innerW < 0 {
+		innerW = 0
+	}
 
 	const minWidthForPet = 100
 	showPet := m.width >= minWidthForPet
@@ -148,25 +154,33 @@ func (m model) DebugParts() (string, string, string, int) {
 	header := m.renderHeader(m.width)
 	footer := m.renderFooter(m.width)
 	mainH := m.height - lipgloss.Height(header) - lipgloss.Height(footer)
-	if mainH < 0 { mainH = 0 }
-	
-		isWide := m.width >= 80
-		var content string
-		if isWide {
-			leftW := (m.width * 60) / 100
-			if leftW < 56 { leftW = 56 }
-			if leftW > 70 { leftW = 70 }
-			rightW := m.width - leftW - 1
+	if mainH < 0 {
+		mainH = 0
+	}
+
+	isWide := m.width >= 80
+	var content string
+	if isWide {
+		leftW := (m.width * 60) / 100
+		if leftW < 56 {
+			leftW = 56
+		}
+		if leftW > 70 {
+			leftW = 70
+		}
+		rightW := m.width - leftW - 1
 		leftPane := paneStyle.Width(leftW - 2).Height(mainH).Render(m.renderList(leftW-4, mainH))
 		rightContent := m.renderBuilder(rightW-4, mainH, false)
 		rightPane := paneStyle.Width(rightW - 2).Height(mainH).Render(rightContent)
 		var borderStr string
-		if mainH > 0 { borderStr = strings.Repeat("│\n", mainH-1) + "│" }
+		if mainH > 0 {
+			borderStr = strings.Repeat("│\n", mainH-1) + "│"
+		}
 		border := borderStyle.Render(borderStr)
-		
+
 		var out strings.Builder
 		for i, l := range strings.Split(rightContent, "\n") {
-			if lipgloss.Width(l) > rightW - 4 {
+			if lipgloss.Width(l) > rightW-4 {
 				out.WriteString(fmt.Sprintf("Line %d is too long! Width: %d, Max: %d. Text: %s\n", i, lipgloss.Width(l), rightW-4, l))
 			}
 		}
@@ -205,7 +219,9 @@ func (m model) renderHeader(w int) string {
 
 	innerW := w - 2
 	space := innerW - lipgloss.Width(title) - lipgloss.Width(status)
-	if space < 0 { space = 0 }
+	if space < 0 {
+		space = 0
+	}
 
 	barStyle := lipgloss.NewStyle().Padding(0, 1).Width(w)
 	headerRow := barStyle.Render(title + strings.Repeat(" ", space) + status)
@@ -214,44 +230,52 @@ func (m model) renderHeader(w int) string {
 	return result
 }
 
-	func (m model) renderFooter(w int) string {
-		border := borderStyle.Render(strings.Repeat("─", w))
-		
-		var helpView string
-		if m.state == stateDashboard {
-			if m.confirmDelete {
-				filename := ""
-				if len(m.minions) > 0 {
-					filename = m.minions[m.cursor].Filename
-				}
-				helpView = lipgloss.NewStyle().Foreground(colorError).Bold(true).Render(fmt.Sprintf("[!] Delete minion file '%s'? Press 'y' to confirm, or 'esc' to cancel.", filename))
-			} else {
-				m.help.ShortSeparator = " • "
-				helpView = m.help.View(m.keys)
+func (m model) renderFooter(w int) string {
+	border := borderStyle.Render(strings.Repeat("─", w))
+
+	var helpView string
+	if m.state == stateDashboard {
+		if m.confirmDelete {
+			filename := ""
+			if len(m.minions) > 0 {
+				filename = m.minions[m.cursor].Filename
 			}
-		} else if m.state == stateDetail {
-			helpView = mutedStyle.Render("esc back • space toggle • r run • s stop • l logs • e edit")
-		} else if m.state == stateForm {
-			if m.confirmDelete {
-				helpView = lipgloss.NewStyle().Foreground(colorError).Bold(true).Render("[!] Delete this item? Press 'y' to confirm, or 'esc' to cancel.")
-			} else if m.editMode || m.addStepMode || m.addSubItemField != "" {
-				helpView = mutedStyle.Render("enter Save • esc Cancel")
-			} else {
-				helpView = mutedStyle.Render("↑/k up • ↓/j down • shift+↑/↓ move • x delete • a add • enter edit • s save • esc back")
-				if m.dirty {
-					helpView += "    " + dirtyStyle.Render("[unsaved]")
-				}
-			}
+			helpView = lipgloss.NewStyle().Foreground(colorError).Bold(true).Render(fmt.Sprintf("[!] Delete minion file '%s'? Press 'y' to confirm, or 'esc' to cancel.", filename))
 		} else {
 			m.help.ShortSeparator = " • "
 			helpView = m.help.View(m.keys)
 		}
+	} else if m.state == stateDetail {
+		helpView = mutedStyle.Render("esc back • space toggle • r run • s stop • l logs • e edit")
+	} else if m.state == stateForm {
+		if m.confirmDelete {
+			helpView = lipgloss.NewStyle().Foreground(colorError).Bold(true).Render("[!] Delete this item? Press 'y' to confirm, or 'esc' to cancel.")
+		} else if m.editMode || m.addStepMode || m.addSubItemField != "" {
+			helpView = mutedStyle.Render("enter Save • esc Cancel")
+		} else {
+			helpView = mutedStyle.Render("↑/k up • ↓/j down • shift+↑/↓ move • x delete • a add • enter edit • s save • esc back")
+			if m.dirty {
+				helpView += "    " + dirtyStyle.Render("[unsaved]")
+			}
+		}
+	} else {
+		m.help.ShortSeparator = " • "
+		helpView = m.help.View(m.keys)
+	}
 
-		footerLine := lipgloss.NewStyle().Padding(0, 1).Width(w).Render(helpView)
+	footerLine := lipgloss.NewStyle().Padding(0, 1).Width(w).Render(helpView)
+	if m.notice != "" {
+		// Operator feedback (declined toggle, failed spawn, reverted
+		// flip) must be visible on EVERY screen — a footer notice line
+		// renders in both the dashboard and the detail view, unlike the
+		// log viewport which only exists on the logs screen.
+		noticeLine := lipgloss.NewStyle().Padding(0, 1).Width(w).Foreground(colorError).Render("[!] " + m.notice)
+		return border + "\n" + noticeLine + "\n" + footerLine + "\n" + border
+	}
 	return border + "\n" + footerLine + "\n" + border
 }
 
-	func formatNextRun(d time.Duration) string {
+func formatNextRun(d time.Duration) string {
 	if d < 0 {
 		return "now"
 	}
@@ -269,154 +293,168 @@ func (m model) renderHeader(w int) string {
 	return fmt.Sprintf("in %dh %dm", h, m)
 }
 
-	func (m model) renderList(w, h int) string {
-		if len(m.minions) == 0 {
-			return mutedStyle.Render("No minions found.\nPress 'n' to create one.")
+func (m model) renderList(w, h int) string {
+	if len(m.minions) == 0 {
+		return mutedStyle.Render("No minions found.\nPress 'n' to create one.")
+	}
+
+	nameW := 30
+	schedW := 13
+	nextW := 11
+
+	var headerLines []string
+	nameHPad := nameW - lipgloss.Width("NAME")
+	if nameHPad < 0 {
+		nameHPad = 0
+	}
+	schedHPad := schedW - lipgloss.Width("SCHEDULE")
+	if schedHPad < 0 {
+		schedHPad = 0
+	}
+	headerLines = append(headerLines, fmt.Sprintf("    %s%s %s%s   %s",
+		headerStyle.Render("NAME"), strings.Repeat(" ", nameHPad),
+		headerStyle.Render("SCHEDULE"), strings.Repeat(" ", schedHPad),
+		headerStyle.Render("NEXT RUN")))
+	headerLines = append(headerLines, "")
+
+	var minionRows []string
+
+	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+	now := time.Now()
+
+	for i, mc := range m.minions {
+		cursor := " "
+		nameStyle := lipgloss.NewStyle().Foreground(colorNormal)
+
+		if i == m.cursor {
+			nameStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("220")).Bold(true)
+			cursor = lipgloss.NewStyle().Foreground(lipgloss.Color("68")).Render("▌")
 		}
 
-		nameW := 30
-		schedW := 13
-		nextW := 11
+		isStarted := false
+		if m.db != nil {
+			isStarted = m.db.GetMinionStatus(mc.Filename)
+		}
 
-		var headerLines []string
-		nameHPad := nameW - lipgloss.Width("NAME")
-		if nameHPad < 0 { nameHPad = 0 }
-		schedHPad := schedW - lipgloss.Width("SCHEDULE")
-		if schedHPad < 0 { schedHPad = 0 }
-		headerLines = append(headerLines, fmt.Sprintf("    %s%s %s%s   %s",
-			headerStyle.Render("NAME"), strings.Repeat(" ", nameHPad),
-			headerStyle.Render("SCHEDULE"), strings.Repeat(" ", schedHPad),
-			headerStyle.Render("NEXT RUN")))
-		headerLines = append(headerLines, "")
+		isActive := m.activeJobs[mc.Filename]
+		isDraft := false
+		if mc.Enabled != nil && !*mc.Enabled {
+			isDraft = true
+		}
 
-		var minionRows []string
+		var dot string
+		var schedStatus string
+		var nextStatus string
 
-		parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
-		now := time.Now()
+		rawSched := engine.ExtractSchedule(mc)
+		cronExpr, _ := engine.ParseToCron(rawSched)
+		var nextTime time.Time
+		if cronExpr != "" {
+			parsed, err := parser.Parse(cronExpr)
+			if err == nil {
+				nextTime = parsed.Next(now)
+			}
+		}
 
-		for i, mc := range m.minions {
-			cursor := " "
-			nameStyle := lipgloss.NewStyle().Foreground(colorNormal)
-
-			if i == m.cursor {
-				nameStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("220")).Bold(true)
-				cursor = lipgloss.NewStyle().Foreground(lipgloss.Color("68")).Render("▌")
+		if isDraft {
+			if i != m.cursor {
+				nameStyle = lipgloss.NewStyle().Foreground(colorMuted)
+			}
+			dot = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("○")
+			schedStatus = mutedStyle.Render("Disabled")
+			nextStatus = mutedStyle.Render("-")
+		} else if m.stoppingMinions[mc.Filename] {
+			dot = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("▶")
+			schedStatus = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Stopping...")
+			nextStatus = mutedStyle.Render("-")
+		} else if isActive {
+			dot = lipgloss.NewStyle().Foreground(colorSuccess).Render("▶")
+			schedStatus = lipgloss.NewStyle().Foreground(colorSuccess).Render("Running")
+			nextStatus = mutedStyle.Render("-")
+		} else if !isStarted {
+			dot = mutedStyle.Render("○")
+			schedStatus = mutedStyle.Render("Down")
+			nextStatus = mutedStyle.Render("-")
+		} else {
+			if !m.daemonRunning {
+				dot = lipgloss.NewStyle().Foreground(lipgloss.Color("238")).Render("■")
+			} else {
+				dot = mutedStyle.Render("●")
 			}
 
-			isStarted := false
-			if m.db != nil {
-				isStarted = m.db.GetMinionStatus(mc.Filename)
-			}
-
-			isActive := m.activeJobs[mc.Filename]
-			isDraft := false
-			if mc.Enabled != nil && !*mc.Enabled {
-				isDraft = true
-			}
-
-			var dot string
-			var schedStatus string
-			var nextStatus string
-
-			rawSched := engine.ExtractSchedule(mc)
-			cronExpr, _ := engine.ParseToCron(rawSched)
-			var nextTime time.Time
-			if cronExpr != "" {
-				parsed, err := parser.Parse(cronExpr)
-				if err == nil {
-					nextTime = parsed.Next(now)
-				}
-			}
-
-			if isDraft {
-				if i != m.cursor {
-					nameStyle = lipgloss.NewStyle().Foreground(colorMuted)
-				}
-				dot = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("○")
-				schedStatus = mutedStyle.Render("Disabled")
-				nextStatus = mutedStyle.Render("-")
-			} else if m.stoppingMinions[mc.Filename] {
-				dot = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("▶")
-				schedStatus = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("Stopping...")
-				nextStatus = mutedStyle.Render("-")
-			} else if isActive {
-				dot = lipgloss.NewStyle().Foreground(colorSuccess).Render("▶")
-				schedStatus = lipgloss.NewStyle().Foreground(colorSuccess).Render("Running")
-				nextStatus = mutedStyle.Render("-")
-			} else if !isStarted {
-				dot = mutedStyle.Render("○")
-				schedStatus = mutedStyle.Render("Down")
+			if rawSched == "" {
+				schedStatus = mutedStyle.Render("Manual")
 				nextStatus = mutedStyle.Render("-")
 			} else {
-				if !m.daemonRunning {
-					dot = lipgloss.NewStyle().Foreground(lipgloss.Color("238")).Render("■")
-				} else {
-					dot = mutedStyle.Render("●")
+				dispSched := rawSched
+				if lipgloss.Width(dispSched) > schedW {
+					dispSched = dispSched[:schedW-3] + "..."
 				}
+				schedStatus = mutedStyle.Render(dispSched)
 
-				if rawSched == "" {
-					schedStatus = mutedStyle.Render("Manual")
+				if nextTime.IsZero() {
 					nextStatus = mutedStyle.Render("-")
 				} else {
-					dispSched := rawSched
-					if lipgloss.Width(dispSched) > schedW {
-						dispSched = dispSched[:schedW-3] + "..."
-					}
-					schedStatus = mutedStyle.Render(dispSched)
-
-					if nextTime.IsZero() {
-						nextStatus = mutedStyle.Render("-")
+					if !m.daemonRunning {
+						nextStatus = mutedStyle.Render(nextTime.Format("02 Jan 15:04"))
 					} else {
-						if !m.daemonRunning {
-							nextStatus = mutedStyle.Render(nextTime.Format("02 Jan 15:04"))
-						} else {
-							nextStatus = lipgloss.NewStyle().Foreground(colorNormal).Render(nextTime.Format("02 Jan 15:04"))
-						}
+						nextStatus = lipgloss.NewStyle().Foreground(colorNormal).Render(nextTime.Format("02 Jan 15:04"))
 					}
 				}
 			}
-
-			name := mc.Name
-			if lipgloss.Width(name) > nameW {
-				name = name[:nameW-3] + "..."
-			}
-			namePad := nameW - lipgloss.Width(name)
-			if namePad < 0 { namePad = 0 }
-
-			schedPad := schedW - lipgloss.Width(schedStatus)
-			if schedPad < 0 { schedPad = 0 }
-			nextPad := nextW - lipgloss.Width(nextStatus)
-			if nextPad < 0 { nextPad = 0 }
-
-			row := fmt.Sprintf(" %s %s%s%s %s%s   %s%s",
-				dot, cursor, nameStyle.Render(name), strings.Repeat(" ", namePad),
-				schedStatus, strings.Repeat(" ", schedPad),
-				nextStatus, strings.Repeat(" ", nextPad))
-
-			minionRows = append(minionRows, row)
 		}
 
-		start := m.listOffset
-		end := start + (h - 2)
-		if end > len(minionRows) { end = len(minionRows) }
-		if start > end { start = end }
-
-		visibleRows := append(headerLines, minionRows[start:end]...)
-
-		tableW := 1 + 1 + 1 + 1 + nameW + 1 + schedW + 3 + nextW
-		pad := 0
-		if w > tableW {
-			pad = (w - tableW) / 2
+		name := mc.Name
+		if lipgloss.Width(name) > nameW {
+			name = name[:nameW-3] + "..."
 		}
-		if pad > 0 {
-			prefix := strings.Repeat(" ", pad)
-			for i, line := range visibleRows {
-				visibleRows[i] = prefix + line
-			}
+		namePad := nameW - lipgloss.Width(name)
+		if namePad < 0 {
+			namePad = 0
 		}
 
-		return strings.Join(visibleRows, "\n")
+		schedPad := schedW - lipgloss.Width(schedStatus)
+		if schedPad < 0 {
+			schedPad = 0
+		}
+		nextPad := nextW - lipgloss.Width(nextStatus)
+		if nextPad < 0 {
+			nextPad = 0
+		}
+
+		row := fmt.Sprintf(" %s %s%s%s %s%s   %s%s",
+			dot, cursor, nameStyle.Render(name), strings.Repeat(" ", namePad),
+			schedStatus, strings.Repeat(" ", schedPad),
+			nextStatus, strings.Repeat(" ", nextPad))
+
+		minionRows = append(minionRows, row)
 	}
+
+	start := m.listOffset
+	end := start + (h - 2)
+	if end > len(minionRows) {
+		end = len(minionRows)
+	}
+	if start > end {
+		start = end
+	}
+
+	visibleRows := append(headerLines, minionRows[start:end]...)
+
+	tableW := 1 + 1 + 1 + 1 + nameW + 1 + schedW + 3 + nextW
+	pad := 0
+	if w > tableW {
+		pad = (w - tableW) / 2
+	}
+	if pad > 0 {
+		prefix := strings.Repeat(" ", pad)
+		for i, line := range visibleRows {
+			visibleRows[i] = prefix + line
+		}
+	}
+
+	return strings.Join(visibleRows, "\n")
+}
 
 func (m model) renderBuilder(w, h int, isEditMode bool) string {
 	return m.builderViewport.View()
@@ -592,18 +630,18 @@ func (m model) renderBuilderString(w, h int, isEditMode bool) string {
 					m.textInput.Width = inputW
 					target.WriteString(fmt.Sprintf("%s%s\n", fullCursor, m.textInput.View()))
 					var allSugs []string
-				if m.addSubItemField == "From" {
-					allSugs = []string{"url", "search", "minion", "command", "file"}
-				} else {
-					allSugs = []string{"ntfy", "discord", "http_request", "minion", "file"}
-				}
-				input := strings.ToLower(strings.TrimSpace(m.textInput.Value()))
-				var sugs []string
-				for _, s := range allSugs {
-					if strings.HasPrefix(s, input) {
-						sugs = append(sugs, s)
+					if m.addSubItemField == "From" {
+						allSugs = []string{"url", "search", "minion", "command", "file"}
+					} else {
+						allSugs = []string{"ntfy", "discord", "http_request", "minion", "file"}
 					}
-				}
+					input := strings.ToLower(strings.TrimSpace(m.textInput.Value()))
+					var sugs []string
+					for _, s := range allSugs {
+						if strings.HasPrefix(s, input) {
+							sugs = append(sugs, s)
+						}
+					}
 					if len(sugs) > 0 {
 						for j, s := range sugs {
 							if j == 0 {
@@ -946,10 +984,10 @@ func (m model) renderBuilderString(w, h int, isEditMode bool) string {
 			switch row.Type {
 			case rowStepHeader:
 				continue
-		case rowSpacer:
-			cardBuf.WriteString("\n")
-			globalIdx++
-			continue
+			case rowSpacer:
+				cardBuf.WriteString("\n")
+				globalIdx++
+				continue
 			case rowAddStep:
 				globalIdx++
 				continue
@@ -1055,11 +1093,11 @@ func (m model) renderEnvEditor(w, h int) string {
 	out.WriteString(titleStyle.Render("Secrets & Environment (.env)") + "\n")
 	out.WriteString(mutedStyle.Render("These variables can be injected into any minion using ${VAR_NAME}") + "\n")
 	out.WriteString(borderStyle.Render(strings.Repeat("─", w)) + "\n")
-	
+
 	m.textArea.SetWidth(w)
 	m.textArea.SetHeight(h - 6)
 	out.WriteString(m.textArea.View() + "\n")
-	
+
 	out.WriteString(borderStyle.Render(strings.Repeat("─", w)) + "\n")
 	out.WriteString(mutedStyle.Render("esc Save & Return"))
 	return out.String()
@@ -1095,13 +1133,15 @@ func (m model) renderLogs(w, h int) string {
 	out.WriteString("\n")
 
 	out.WriteString(borderStyle.Render(strings.Repeat("─", w)) + "\n")
-	
+
 	m.logViewport.Width = w
-	
+
 	vpH := h - 5
-	if vpH < 0 { vpH = 0 }
+	if vpH < 0 {
+		vpH = 0
+	}
 	m.logViewport.Height = vpH
-	
+
 	out.WriteString(m.logViewport.View())
 
 	return out.String()

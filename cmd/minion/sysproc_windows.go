@@ -7,6 +7,6 @@ import (
 )
 
 func setSysProcAttr(cmd *exec.Cmd) {
-	// On Windows, detachment behaves differently. 
+	// On Windows, detachment behaves differently.
 	// We don't set Setsid here.
 }

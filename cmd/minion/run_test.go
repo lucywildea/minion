@@ -9,12 +9,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
 	"minion/internal/config"
+	"minion/internal/store"
 	"minion/internal/types"
 )
 
@@ -156,5 +158,45 @@ func TestRunInlineTellFile(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "text: saved-result") {
 		t.Fatalf("unexpected tell.file output: %s", data)
+	}
+}
+
+// A queued run must not resurrect a job the operator disabled while the
+// request waited: executing it would run work they explicitly turned off
+// (reviewer: round15 aged-disabled).
+func TestProcessRunQueueDropsDisabledJob(t *testing.T) {
+	tmp := t.TempDir()
+	oldMinions, oldPID := config.MinionsDir, config.PIDPath
+	config.MinionsDir = tmp + "/minions"
+	config.PIDPath = tmp + "/minion.pid"
+	t.Cleanup(func() { config.MinionsDir, config.PIDPath = oldMinions, oldPID })
+	if err := os.MkdirAll(config.MinionsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `name: example
+enabled: false
+schedule: '13 4 1 1 *'
+sources:
+  - type: command
+    command: echo hi
+`
+	if err := os.WriteFile(config.MinionsDir+"/example.yaml", []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.InitStore(tmp + "/minion.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.QueueRun("example.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	var cancels sync.Map
+	if spawned := processRunQueue(context.Background(), db, &cancels); spawned {
+		t.Fatal("disabled queued job was executed")
+	}
+	queue, _ := db.GetRunQueue()
+	if len(queue) != 0 {
+		t.Fatalf("disabled queue row was kept: %v", queue)
 	}
 }
